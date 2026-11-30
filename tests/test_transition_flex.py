@@ -90,7 +90,7 @@ class DirectTest(unittest.TestCase):
             (root / "ALLOW_RATE_PROBE").unlink()
             self.assertEqual(Probe(root).target(342, 0, 0, True), 900)
 
-    def test_distinct_limits_require_current_project_headroom(self):
+    def test_generic_project_limits_cannot_override_route_specific_cap(self):
         ctrl = Controller()
         ctrl.ok = 299
         h = {}
@@ -101,36 +101,41 @@ class DirectTest(unittest.TestCase):
         ):
             h["x-ratelimit-limit-" + k] = str(v)
             h["x-ratelimit-remaining-" + k] = str(v - 12)
-        self.assertFalse(ctrl.separate(1000))
+        self.assertFalse(ctrl.headroom(1000))
         ctrl.observe(response("a"), h, 1, 1000)
-        self.assertTrue(ctrl.separate(1001))
-        self.assertEqual(ctrl.verified_direct_ceiling, 1400)
-        self.assertFalse(ctrl.separate(1060))
+        self.assertTrue(ctrl.headroom(1001))
+        self.assertEqual(ctrl.verified_direct_ceiling, 880)
+        self.assertFalse(ctrl.headroom(1060))
         low_images = {
             **h,
             "x-ratelimit-limit-input-images": "120000",
             "x-ratelimit-remaining-input-images": "115000",
         }
         ctrl.observe(response("b"), low_images, 1, 1002)
-        self.assertEqual(ctrl.verified_direct_ceiling, 1000)
+        self.assertEqual(ctrl.verified_direct_ceiling, 880)
         ctrl.observe(response("c"), {**h, "x-ratelimit-remaining-tokens": "0"}, 1, 1003)
-        self.assertFalse(ctrl.separate(1003))
+        self.assertFalse(ctrl.headroom(1003))
         with tempfile.TemporaryDirectory() as d:
             led = Ledger(Path(d) / "db")
             for _ in range(3):
-                self.assertTrue(
-                    led.admit("batch", 240, 100, distinct=True, batch_limit=840)
-                )
-            self.assertTrue(
-                led.admit("flex", 200, 100, distinct=True, direct_limit=900)
-            )
+                self.assertTrue(led.admit("batch", 240, 100, batch_limit=840))
+            self.assertTrue(led.admit("flex", 200, 100, direct_limit=50000))
             self.assertFalse(led.admit("flex", 1, 100))
+            self.assertFalse(led.admit("flex", 1, 100, direct_limit=50000))
+            self.assertFalse(led.admit("batch", 240, 100, batch_limit=50000))
+            peer = Ledger(Path(d) / "db")
+            led.cool(300)
+            peer.cool(200)  # A later reply with a shorter reset must not undo it.
+            self.assertFalse(peer.admit("batch", 1, 299))
+            self.assertTrue(peer.admit("flex", 240, 301, direct_limit=50000))
+            self.assertTrue(peer.admit("flex", 160, 301, direct_limit=50000))
+            self.assertFalse(peer.admit("flex", 1, 301, direct_limit=50000))
+            self.assertTrue(peer.admit("batch", 240, 301))
+            self.assertFalse(peer.admit("batch", 1, 301))
             self.assertTrue(
-                led.admit("flex", 200, 100, distinct=True, direct_limit=900)
+                all(peer.admit("flex", 220, 1201, direct_limit=50000) for _ in range(4))
             )
-            self.assertFalse(
-                led.admit("batch", 240, 100, distinct=True, batch_limit=840)
-            )
+            self.assertFalse(peer.admit("flex", 1, 1201, direct_limit=50000))
 
     def test_per_request_capacity_signal_does_not_suspend_unrelated_healthy_work(self):
         ctrl = Controller()

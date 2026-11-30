@@ -10,6 +10,7 @@ from openai import APIConnectionError, APIStatusError
 from .campaign import drive
 from .common import save
 from .corpus import PACK
+from .budget import Ledger
 
 
 def main():
@@ -61,6 +62,19 @@ def main():
         except BlockingIOError:
             time.sleep(30)
         except (APIConnectionError, APIStatusError) as exc:
+            if isinstance(exc, APIStatusError) and exc.status_code == 429:
+                from .flex import reset_seconds
+
+                led = Ledger(r / "budget.sqlite")
+                try:
+                    led.cool(
+                        time.time()
+                        + max(
+                            60.0, reset_seconds(exc.response.headers.get("retry-after"))
+                        )
+                    )
+                finally:
+                    led.db.close()
             if isinstance(exc, APIStatusError) and (
                 exc.status_code not in (408, 429, 500, 502, 503, 504)
                 or getattr(exc, "code", "")

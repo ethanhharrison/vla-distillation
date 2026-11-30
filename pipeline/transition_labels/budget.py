@@ -9,6 +9,10 @@ CAP = 1_500_000_000_000
 MARGIN = 1_000_000_000  # Leave $1 for metering rounding and preflight calls.
 MAX_OUTPUT = 1024
 MODEL = "gpt-6.1-terra"
+# Terra returned a route-specific 1,000 RPM rejection despite much higher
+# generic response headers. Count individual Batch rows as well as Flex calls.
+JOINT_RPM = 920
+LENT_RPM = 880
 # US/global Batch short-context prices, per token. Verified 2026-11-30.
 RATES = dict(input=500, read=25, write30=625, write12=1250, output=2500)
 
@@ -64,6 +68,7 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS flex_routes(num INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS admissions(at REAL NOT NULL, route TEXT NOT NULL, rows INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS wire_at ON admissions(at);
+            CREATE TABLE IF NOT EXISTS wire_state(name TEXT PRIMARY KEY, value REAL NOT NULL);
         """)
 
     @contextlib.contextmanager
@@ -112,6 +117,13 @@ class Ledger:
             (time.time() - window,),
         ).fetchone()[0]
 
+    def cool(self, until):
+        with self.transaction():
+            self.db.execute(
+                "INSERT INTO wire_state VALUES('cooldown',?) ON CONFLICT(name) DO UPDATE SET value=max(value,excluded.value)",
+                (until,),
+            )
+
     def admit(
         self,
         route,
@@ -120,22 +132,28 @@ class Ledger:
         *,
         direct_limit=680,
         batch_limit=920,
-        distinct=False,
     ):
         """Rolling 60s wire budget shared by all transports in this project."""
         if route not in ("batch", "flex") or not 1 <= rows <= 240:
             raise ValueError("Invalid wire admission")
         now = time.time() if now is None else now
         with self.transaction():
+            cooldown = self.db.execute(
+                "SELECT value FROM wire_state WHERE name='cooldown'"
+            ).fetchone()
+            if cooldown and now < cooldown[0]:
+                return False
+            recovering = bool(cooldown and now < cooldown[0] + 900)
             self.db.execute("DELETE FROM admissions WHERE at<=?", (now - 60,))
             both, direct = self.db.execute(
                 "SELECT coalesce(sum(rows),0),coalesce(sum(CASE WHEN route='flex' THEN rows ELSE 0 END),0) FROM admissions"
             ).fetchone()
             if (
-                both + rows > (2200 if distinct else 920)
+                both + rows > (640 if recovering else JOINT_RPM)
                 or (
                     route == "flex"
-                    and direct + rows > min(1400 if distinct else 680, direct_limit)
+                    and direct + rows
+                    > min(400 if recovering else LENT_RPM, direct_limit)
                 )
                 or (route == "batch" and both - direct + rows > min(920, batch_limit))
             ):

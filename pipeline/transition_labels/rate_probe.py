@@ -52,8 +52,10 @@ def choose_shape(rows):
 
 class Probe:
     def __init__(self, root, *, shaping=False):
-        name = "dispatch-shape" if shaping else "rate-experiment"
-        self.flag = root / ("ALLOW_SHAPE_PROBE" if shaping else "ALLOW_RATE_PROBE")
+        name = "dispatch-shape-shared" if shaping else "rate-experiment"
+        self.flag = root / (
+            "ALLOW_SHARED_SHAPE_PROBE" if shaping else "ALLOW_RATE_PROBE"
+        )
         self.stages = SHAPES if shaping else STAGES
         self.pick = choose_shape if shaping else choose
         self.path = root / (name + ".json")

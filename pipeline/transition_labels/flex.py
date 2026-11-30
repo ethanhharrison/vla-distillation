@@ -16,7 +16,7 @@ import httpx2 as httpx
 from openai import APIConnectionError, APIStatusError, OpenAI
 
 from . import batch
-from .budget import Ledger, MAX_OUTPUT, MODEL, charge, upper
+from .budget import LENT_RPM, Ledger, MAX_OUTPUT, MODEL, charge, upper
 from .campaign import finish_rows
 from .common import lines, save
 from .rate_probe import Pacer, Probe
@@ -292,7 +292,7 @@ class Controller:
         self.verified_headroom_at = 0.0
         self.verified_direct_ceiling = 680
 
-    def separate(self, now):
+    def headroom(self, now):
         return (
             self.ok >= 300
             and 0 <= now - self.verified_headroom_at < 60
@@ -338,7 +338,7 @@ class Controller:
             if verified:
                 self.verified_headroom_at = now
                 self.verified_direct_ceiling = min(
-                    1400,
+                    LENT_RPM,
                     int(headers["x-ratelimit-limit-requests"]) // 10,
                     15 * int(headers["x-ratelimit-limit-tokens"]) // (100 * 4200),
                     int(headers["x-ratelimit-limit-input-images"]) // (10 * 12),
@@ -425,13 +425,13 @@ def run(root):
     froot.mkdir(exist_ok=True)
     ledger = Ledger(root / "budget.sqlite")
     ctrl = Controller()
-    probe = Probe(froot)
     shapes = Probe(froot, shaping=True)
     pacer = Pacer()
     packs = {}
     pending = {}
     seen_at = 0.0
     pulse_at = 0.0
+    lend = False
     if (froot / "halt.json").exists():
         ctrl.stop = json.loads((froot / "halt.json").read_text())["reason"]
     with (
@@ -450,6 +450,9 @@ def run(root):
             now = time.time()
             changed = set()
             if now - seen_at >= 2:
+                runway = froot / "batch-runway.json"
+                info = json.loads(runway.read_text()) if runway.is_file() else {}
+                lend = bool(info.get("lend") and 0 <= now - info.get("at", 0) < 120)
                 rows = ledger.db.execute(
                     "SELECT num FROM jobs JOIN flex_routes USING(num) WHERE settled IS NULL ORDER BY num"
                 ).fetchall()
@@ -498,9 +501,16 @@ def run(root):
                     evidence["response"]["status_code"] == 429
                     and evidence["disposition"] != "resource_unavailable"
                 ):
+                    until = now + max(60.0, reset_seconds(headers.get("retry-after")))
+                    ledger.cool(until)
+                    ctrl.blocked_until = max(ctrl.blocked_until, until)
                     save(
                         froot / "shared-quota-only.json",
-                        {"at": now, "reason": "Direct project rate limit"},
+                        {
+                            "at": now,
+                            "reason": "Direct project rate limit",
+                            "cooldown_until": until,
+                        },
                     )
                 if (
                     evidence["disposition"] == "resource_unavailable"
@@ -525,16 +535,10 @@ def run(root):
                 if pack.counts().get("done", 0) == pack.c["count"]:
                     pack.finish(ledger)
                     del packs[n]
-            distinct = (
-                ctrl.separate(now)
-                and (froot / "ALLOW_DISTINCT_LIMITS").is_file()
-                and not (froot / "shared-quota-only.json").exists()
-            )
-            healthy = distinct and ctrl.rpm >= 680 and not ctrl.stop
-            target = probe.target(now, ctrl.ok, ctrl.errors, healthy)
-            shape = bool(
-                shapes.target(now, ctrl.ok, ctrl.errors, healthy and probe.decision)
-            )
+            verified = ctrl.headroom(now)
+            healthy = verified and ctrl.rpm >= 680 and not ctrl.stop
+            target = LENT_RPM if lend else 680
+            shape = bool(shapes.target(now, ctrl.ok, ctrl.errors, healthy and lend))
             direct_rpm = (
                 min(target, ctrl.verified_direct_ceiling) if healthy else ctrl.rpm
             )
@@ -552,8 +556,8 @@ def run(root):
                     at=now,
                     target_packs=depth,
                     direct_rpm=direct_rpm if ctrl.ok and not ctrl.stop else 0,
-                    distinct_quotas=distinct,
-                    probe_stage=len(probe.rows),
+                    distinct_quotas=False,
+                    verified_headroom=verified,
                     probe_ceiling=target,
                     paced=shape,
                     shape_stage=len(shapes.rows),
@@ -596,9 +600,7 @@ def run(root):
                         row = pack.next_ready(now)
                         if not row:
                             break
-                        if not ledger.admit(
-                            "flex", 1, direct_limit=direct_rpm, distinct=distinct
-                        ):
+                        if not ledger.admit("flex", 1, direct_limit=direct_rpm):
                             no_admission = True
                             break
                         rid, _, prior = row

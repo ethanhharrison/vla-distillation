@@ -17,7 +17,17 @@ from openai import NotFoundError, OpenAI
 from PIL import Image
 
 from . import batch
-from .budget import CAP, MARGIN, MAX_OUTPUT, MODEL, Ledger, NoRoom, charge, upper
+from .budget import (
+    CAP,
+    JOINT_RPM,
+    MARGIN,
+    MAX_OUTPUT,
+    MODEL,
+    Ledger,
+    NoRoom,
+    charge,
+    upper,
+)
 from .common import digest, lines, save, save_lines
 from .corpus import build_pack, min_headroom, packs_path
 from .data import SLOTS
@@ -568,19 +578,26 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
             tail_credit = tails - (tails * 8 + 239) // 240
             running -= tail_credit
             available, quota = pace(root, ledger, active, rate_window)
-            stop_distinct = root / "flex" / "shared-quota-only.json"
-            distinct = (
-                bool(direct_health.get("distinct_quotas"))
-                and not stop_distinct.exists()
-            )
-            if distinct and available <= 3 and active >= 8:
+            if (root / "flex").is_dir():
+                # When the asynchronous queue already contains hours of unstarted
+                # work, lend the unused share of the *same* rolling allowance.
+                cold = ledger.db.execute(
+                    "SELECT count(*) FROM jobs j LEFT JOIN progress p USING(num) "
+                    "WHERE j.settled IS NULL AND coalesce(p.complete,0)+coalesce(p.failed,0)=0 "
+                    "AND j.num NOT IN (SELECT num FROM flex_routes)"
+                ).fetchone()[0]
                 save(
-                    stop_distinct,
-                    {"at": time.time(), "reason": "Batch rejection backoff"},
+                    root / "flex" / "batch-runway.json",
+                    dict(
+                        at=time.time(),
+                        cold=cold,
+                        lend=(
+                            cold >= 128
+                            and len(pending) >= 200
+                            and "capacity_rejected" not in states
+                        ),
+                    ),
                 )
-                distinct = False
-            if distinct:
-                batch_rpm = 840
             if "capacity_rejected" in states:
                 active = min(active, max(1, running))
                 save(root / "observed_queue.json", dict(active=active, at=time.time()))
@@ -610,7 +627,6 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                         "batch",
                         item[1]["count"],
                         batch_limit=batch_rpm,
-                        distinct=distinct,
                     )
                 ]
             if rate_window and before:
@@ -644,7 +660,7 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
             ready_slots = (
                 max(
                     0,
-                    min(batch_rpm - used_batch, (2200 if distinct else 920) - used_all),
+                    min(batch_rpm - used_batch, JOINT_RPM - used_all),
                 )
                 // 240
             )
@@ -668,7 +684,10 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 and not (root / "flex" / "DRAIN").exists()
             ):
                 ready = None
-                if distinct and (root / "flex" / "ALLOW_READY_BACKLOG").is_file():
+                if (
+                    direct_health.get("verified_headroom")
+                    and (root / "flex" / "ALLOW_READY_BACKLOG").is_file()
+                ):
                     ready = funding.available_rows(root, open_flex, time.time())
                 routes = funding.routes(
                     len(routes),
@@ -734,7 +753,6 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                         "batch",
                         item[1]["count"],
                         batch_limit=batch_rpm,
-                        distinct=distinct,
                     )
                 ]
             if rate_window and jobs:

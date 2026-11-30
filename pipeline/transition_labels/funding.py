@@ -3,7 +3,7 @@
 import sqlite3
 from contextlib import closing
 
-from .budget import upper
+from .budget import LENT_RPM, upper
 
 
 def available_rows(root, open_flex, now):
@@ -40,7 +40,7 @@ def routes(batch, depth, open_flex, room, has_open, *, ready=None, rate=900):
     if ready is not None and depth >= 6:
         # A delayed retry is not runnable work. Keep only two minutes of fresh
         # work ready, independently of nearly completed groups awaiting retries.
-        want = 2 * min(1400, max(680, rate))
+        want = 2 * min(LENT_RPM, max(680, rate))
         missing = max(0, (want - ready + 239) // 240)
         direct = min(6, max(0, 128 - open_flex), max(direct, missing))
     direct = min(direct, room // (2 * bound))
