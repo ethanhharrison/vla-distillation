@@ -82,7 +82,7 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None, route="batch
     mapping = []
     cost = 0
     sidset = set()
-    cache_mode = prefix_cache.mode(root, n)
+    cache_mode = prefix_cache.mode(root, n, route)
     spool.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=spool, delete=False) as tmp:
         temporary = Path(tmp.name)
@@ -272,7 +272,8 @@ def finish_rows(root, n, ledger, c, job, dest, p):
                     raise ValueError("Conflicting no-dispatch evidence")
             elif r.get("disposition") == "resource_unavailable" and (
                 (r.get("response") or {}).get("status_code") == 429
-                and (body.get("error") or {}).get("code") == "resource_unavailable"
+                and (body.get("error") or {}).get("code")
+                in ("resource_unavailable", "flex_unavailable")
                 and not body.get("usage")
             ):
                 pass  # Documented, uncharged Flex capacity rejection.

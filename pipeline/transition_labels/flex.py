@@ -8,7 +8,7 @@ import random
 import re
 import sqlite3
 import time
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -58,6 +58,9 @@ class Pack:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, off INTEGER UNIQUE, state TEXT, tries INTEGER, ready REAL, evidence TEXT)"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS capacity_rejections(id TEXT, attempt INTEGER, evidence TEXT NOT NULL, PRIMARY KEY(id,attempt))"
+        )
         self.file = self.path.open("rb")
         if not self.db.execute("SELECT count(*) FROM items").fetchone()[0]:
             self.db.execute("BEGIN IMMEDIATE")
@@ -102,6 +105,20 @@ class Pack:
             "SELECT id,tries FROM items WHERE state='intent'"
         ).fetchall():
             self.done(rid, failure(rid, tries, "ambiguous_restart"))
+        # Older client versions did not recognize the API's Flex-specific code.
+        for rid, raw in self.db.execute(
+            """SELECT id,evidence FROM items WHERE state='done' AND tries<5 AND
+            json_extract(evidence,'$.disposition')='rejected' AND
+            json_extract(evidence,'$.response.status_code')=429 AND
+            json_extract(evidence,'$.response.body.error.code')='flex_unavailable'"""
+        ).fetchall():
+            previous = json.loads(raw)
+            previous["disposition"] = "resource_unavailable"
+            self.log_capacity(rid, previous)
+            self.db.execute(
+                "UPDATE items SET state='ready',ready=?,evidence=? WHERE id=?",
+                (time.time() + 60, json.dumps(previous), rid),
+            )
 
     def next_ready(self, now):
         return self.db.execute(
@@ -130,9 +147,16 @@ class Pack:
         )
 
     def retry_unavailable(self, rid, evidence, after):
+        self.log_capacity(rid, evidence)
         self.db.execute(
             "UPDATE items SET state='ready',ready=?,evidence=? WHERE id=? AND state='intent'",
             (after, json.dumps(evidence), rid),
+        )
+
+    def log_capacity(self, rid, evidence):
+        self.db.execute(
+            "INSERT OR IGNORE INTO capacity_rejections VALUES(?,?,?)",
+            (rid, evidence["attempts"], json.dumps(evidence, separators=(",", ":"))),
         )
 
     def retire_unsent(self):
@@ -163,6 +187,14 @@ class Pack:
                     raise ValueError("Unresolved direct request")
                 stream.write(raw + "\n")
         os.replace(tmp, dest)
+        if self.db.execute("SELECT 1 FROM capacity_rejections LIMIT 1").fetchone():
+            tmp = out / "capacity-rejections.partial"
+            with gzip.open(tmp, "wt") as f:
+                for (raw,) in self.db.execute(
+                    "SELECT evidence FROM capacity_rejections ORDER BY id,attempt"
+                ):
+                    f.write(raw + "\n")
+            os.replace(tmp, out / "capacity-rejections.jsonl.gz")
         job = dict(
             id="flexgroup-" + self.c["sha256"][:32],
             transport="flex",
@@ -201,7 +233,8 @@ def send(api, rid, tries, body):
         code = exc.code or err.get("code") or err.get("type") or "unknown"
         disp = (
             "resource_unavailable"
-            if exc.status_code == 429 and code == "resource_unavailable"
+            if exc.status_code == 429
+            and code in ("resource_unavailable", "flex_unavailable")
             else "rejected"
         )
         row = failure(
@@ -216,15 +249,12 @@ def send(api, rid, tries, body):
     except (APIConnectionError, httpx.HTTPError):
         h = {}
         row = failure(rid, tries, "ambiguous_network")
-    return (
-        row,
-        {
-            k: v
-            for k, v in h.items()
-            if k.startswith("x-ratelimit-") or k == "retry-after"
-        },
-        time.monotonic() - t,
-    )
+    public_headers = {
+        k: v for k, v in h.items() if k.startswith("x-ratelimit-") or k == "retry-after"
+    }
+    row["rate_headers"] = public_headers
+    row["observed_at"] = time.time()
+    return row, public_headers, time.monotonic() - t
 
 
 def reset_seconds(s):
@@ -256,6 +286,8 @@ class Controller:
         self.last_headers = {}
         self.latency = 0.0
         self.counts = Counter()
+        self.recent = deque(maxlen=40)
+        self.last_capacity_backoff = 0.0
 
     def observe(self, row, headers, elapsed, now):
         self.latency = (
@@ -275,6 +307,8 @@ class Controller:
             )
         except (ValueError, KeyError, TypeError):
             good = False
+        capacity = row["disposition"] == "resource_unavailable"
+        self.recent.append(capacity)
         if good:
             self.ok += 1
             self.clean += 1
@@ -290,9 +324,16 @@ class Controller:
             self.rpm = min(caps)
         else:
             self.errors += 1
-            self.clean = 0
-            self.width = max(1, self.width // 2)
-            self.rpm = max(15, self.rpm // 2)
+            overloaded = (
+                len(self.recent) >= 8
+                and sum(self.recent) / len(self.recent) > 0.3
+                and now - self.last_capacity_backoff >= 5
+            )
+            if not capacity or overloaded:
+                self.clean = 0
+                self.width = max(1, self.width // 2)
+                self.rpm = max(15, self.rpm // 2)
+                self.last_capacity_backoff = now
             self.counts[row["disposition"]] += 1
             code = (body.get("error") or {}).get("code")
             if (
@@ -307,16 +348,25 @@ class Controller:
                 "billing_hard_limit_reached",
             ):
                 self.stop = f"Direct endpoint rejected the request: {status} {code}"
-            elif (
-                self.errors >= 4
-                and self.errors > 0.08 * (self.ok + self.errors)
-                and self.counts["resource_unavailable"] < self.errors
+            elif self.errors - self.counts[
+                "resource_unavailable"
+            ] >= 4 and self.errors - self.counts["resource_unavailable"] > 0.08 * (
+                self.ok + self.errors
             ):
                 self.stop = "Too many non-capacity errors; stop direct admissions"
-            self.blocked_until = max(
-                self.blocked_until,
-                now + max(2.0, reset_seconds(headers.get("retry-after"))),
-            )
+            # A request-specific Flex capacity refusal is not a project quota
+            # exhaustion. Honor its Retry-After on that row. Rate-limit refusals
+            # and low project headroom apply to all new requests.
+            if not capacity or overloaded:
+                self.blocked_until = max(
+                    self.blocked_until,
+                    now
+                    + (
+                        2.0
+                        if capacity
+                        else max(2.0, reset_seconds(headers.get("retry-after")))
+                    ),
+                )
         # Leave headroom for other synchronous clients, including unseen ones.
         for name, needed in (("requests", 2), ("tokens", 4200)):
             rem = headers.get("x-ratelimit-remaining-" + name)
@@ -393,8 +443,14 @@ def run(root):
                     try:
                         charge(served["usage"], pack.bounds[rid])
                     except (KeyError, TypeError, ValueError):
-                        save(root / "PAUSE_NEW", {"reason": "unexpected direct metering", "id": rid})
-                        save(froot / "halt.json", {"reason": "unexpected direct metering", "id": rid})
+                        save(
+                            root / "PAUSE_NEW",
+                            {"reason": "unexpected direct metering", "id": rid},
+                        )
+                        save(
+                            froot / "halt.json",
+                            {"reason": "unexpected direct metering", "id": rid},
+                        )
                         pack.done(rid, evidence)
                         raise
                 ctrl.observe(evidence, headers, elapsed, now)

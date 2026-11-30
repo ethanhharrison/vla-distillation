@@ -59,8 +59,16 @@ def compare(requests, labels):
     return {"use_static": bool(cheaper), "groups": groups}
 
 
-def mode(root, n):
-    config = root / "prefix-cache-trial.json"
+def mode(root, n, route="batch"):
+    stem = "prefix-cache-flex" if route == "flex" else "prefix-cache"
+    config = root / (stem + "-trial.json")
+    if (
+        route == "flex"
+        and not config.exists()
+        and (root / "flex" / "ENABLE_PREFIX_TRIAL").is_file()
+    ):
+        # The exclusively locked dispatcher calls this only for a new pack.
+        save(config, {"num": n})
     if not config.is_file():
         return "control"
     trial = json.loads(config.read_text())["num"]
@@ -68,7 +76,7 @@ def mode(root, n):
         return "trial"
     if n < trial:
         return "control"
-    saved = root / "prefix-cache-decision.json"
+    saved = root / (stem + "-decision.json")
     if not saved.exists():
         folder = root / "labels" / f"{trial:06d}"
         if not (folder / "archive.json").is_file():

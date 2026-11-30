@@ -68,6 +68,9 @@ def publish(root, bucket, folder):
     prefix = f"annotations/{folder.name}/"
     for name in ("responses.jsonl.gz", "labels.jsonl", "errors.jsonl", "receipt.json"):
         result["files"][name] = put(bucket, folder / name, prefix + name)
+    retries = folder / "capacity-rejections.jsonl.gz"
+    if retries.is_file():
+        result["files"][retries.name] = put(bucket, retries, prefix + retries.name)
     if receipt["valid"]:
         table = pq.read_table(folder / "labeled.parquet")
         if table.num_rows != receipt["valid"]:
@@ -150,7 +153,12 @@ def main():
                 ),
             )
         )
-    for name in ("prefix-cache-trial", "prefix-cache-decision"):
+    for name in (
+        "prefix-cache-trial",
+        "prefix-cache-decision",
+        "prefix-cache-flex-trial",
+        "prefix-cache-flex-decision",
+    ):
         path = root / (name + ".json")
         marker = root / (name + "-archive.json")
         if path.is_file() and not marker.exists():

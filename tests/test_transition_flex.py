@@ -8,7 +8,7 @@ from pipeline.transition_labels import batch
 from pipeline.transition_labels.budget import MAX_OUTPUT, MODEL, Ledger, charge, upper
 from pipeline.transition_labels.common import lines, save, save_lines
 from pipeline.transition_labels.corpus import packs_path
-from pipeline.transition_labels.flex import Controller, Pack, reset_seconds
+from pipeline.transition_labels.flex import Controller, Pack, failure, reset_seconds
 from pipeline.transition_labels.request import FIELDS
 
 
@@ -40,6 +40,28 @@ def response(rid, tier="flex"):
 
 
 class DirectTest(unittest.TestCase):
+    def test_per_request_capacity_signal_does_not_suspend_unrelated_healthy_work(self):
+        ctrl = Controller()
+        for i in range(20):
+            ctrl.observe(response(str(i)), {}, 0.2, 100 + i)
+        w = ctrl.width
+        ctrl.observe(
+            failure("new", 1, "resource_unavailable", 429, "flex_unavailable"),
+            {"retry-after": "120"},
+            0.4,
+            121,
+        )
+        self.assertEqual(ctrl.width, w)
+        self.assertFalse(ctrl.stop)
+        self.assertLessEqual(ctrl.blocked_until, 121)
+        ctrl.observe(
+            failure("busy", 1, "rejected", 429, "rate_limit_exceeded"),
+            {"retry-after": "30"},
+            0.3,
+            122,
+        )
+        self.assertGreaterEqual(ctrl.blocked_until, 152)
+
     def test_atomic_shared_admission_and_transport(self):
         with tempfile.TemporaryDirectory() as d:
             a = Ledger(Path(d) / "budget.sqlite")
