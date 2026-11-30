@@ -77,6 +77,35 @@ nonzero for every audited component. After ten updates, the separate 48-row
 holdout scored 0.807 nats per answer/end token. This checks plumbing, not
 caption quality or expected final validation performance.
 
+On a native East5 v5p-256 (128 physical chips, 32 workers), the same model at
+batch 256 and length 1,024 took **2.02 s/update** with EP8, minimal
+rematerialization, two vocabulary tiles, FP32 routing and TPU Flash attention.
+The later test loaded 160,771 real training rows and 1,640 held-out rows; the
+ten updates started from the original weights, not a smoke checkpoint. After
+warmup the synchronized times were 1.99-2.04 s. The held-out CE was 0.835
+nats per answer/end token; all ten optimizer groups updated. At this length
+two passes over one million **training** rows take 4.39 hours of optimizer
+time on 128 chips, excluding input staging, compilation, checkpoint saves
+and held-out scoring. The 32-chip estimate is 11.04 hours.
+
+An all-identical broadcast minibatch on 128 chips exceeded the independently
+chosen numerical tolerance (maximum HF-to-MaxText full-vocabulary KL 0.0526,
+threshold 0.025). Neither reducing expert parallelism to four nor full
+rematerialization fixed it. Highest dot precision reduced it to 0.0275, still
+above threshold. This pathological batch is not the production input. A
+second test put the same held-out row on two distant lanes of the real
+sharded loader, surrounded by other trajectories. The worst KL was 0.02181
+and 0.02076 for the two independent four-image references; all six top tokens
+matched, and the two batch positions agreed. We retain the negative control;
+these results do not establish invariance to every possible batch composition.
+Two more lanes deliberately changed (a) the future answer after the first
+scored position and (b) every masked padding token. On both references the
+first change gave zero KL at the earlier prediction; the second gave zero KL
+at all three predictions. Later logits for the changed answer are not compared
+against the now-wrong HF target. These tests do not change the training data.
+Placement-specific forward evidence is mandatory; a pass from a different
+chip count, expert mesh, sequence length or numerical profile is not accepted.
+
 For a different placement, compile with the measured manifest length and
 repeat the real backward check. The 1,408-token native 128-chip case compiled
 with minimal rematerialization and expert parallelism 8 at about 61.1 GiB per
@@ -98,3 +127,9 @@ into a differently initialized model, and reaches bit-identical parameters,
 optimizer moments and step counter versus uninterrupted training. The separate
 `tests/verify_qwen_loader.py` checks the real four-view input order after seeking
 to a restored update.
+
+`tests/verify_qwen_multihost_resume.py` performs a finite East5 test on all
+32 native workers. The 16x8 sharded AdamW fixture produced four full saves
+and recovered every local parameter, moment and counter byte exactly at
+updates 6 and 12. This tests the multi-host checkpoint implementation, not
+the I/O duration of writing the full 35B-parameter training state.
