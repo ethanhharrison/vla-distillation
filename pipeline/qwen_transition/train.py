@@ -54,6 +54,7 @@ UPSTREAM = {
     "trainers/pre_train/train.py": "65fa91e9f29ebe5b331f9f5b8cb4e93db2551ed0b1eadbd6dbba746d3c205e25",
     "utils/maxtext_utils.py": "1b15b4d9caf07f8c439db4a369d168fbcd0b414b46cffbdcf99a29260fddec4a",
     "common/checkpointing.py": "6538dfb54239533effc1efd08e38d921d123043400dbdfe3bd9c5ca853fcd0ea",
+    "common/metric_logger.py": "08d5b2c388471e7d88fe73680c154d7f451930bc10a87f5c766a3269971af535",
     "input_pipeline/input_pipeline_interface.py": "0726e603fcfa05dbec4516a2d77f53e22a3bc960d67cad444fa903396f03b568",
     "models/qwen3.py": "3d9db029aba2018e975d3be4e6f0f367256f31115954d131802b90f99d615fbc",
 }
@@ -88,11 +89,18 @@ def vision_interface():
 def integrate(manifest, tok, cache, qualification=None):
     import jax
     import jax.numpy as jnp
-    from maxtext.common import checkpointing
+    from maxtext.common import checkpointing, metric_logger
     from maxtext.input_pipeline import input_pipeline_interface
     from maxtext.utils import maxtext_utils, sharding, train_utils
     from maxtext.trainers.pre_train import train
     from .loader import Batches
+    from .metrics_io import split_eval_upload
+
+    metric_logger.MetricLogger.write_metrics_for_gcs = split_eval_upload(
+        metric_logger.MetricLogger.write_metrics_for_gcs,
+        metric_logger._prepare_metrics_for_json,
+        metric_logger.gcs_utils.upload_blob,
+    )
 
     shaped = maxtext_utils.get_shaped_batch
 

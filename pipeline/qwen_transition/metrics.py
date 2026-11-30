@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import importlib.util
 import json
-import math
 import os
 import re
 import subprocess
@@ -14,11 +13,13 @@ from google.cloud import storage
 from google.oauth2.credentials import Credentials
 from pipeline.transition_labels.common import atomic
 from .release import PREFIX
+from .metrics_io import extract
 
 HELPER = Path.home() / "bellman_restore/susiev2_coordination/bin/campaign_wandb.py"
 ENTITY = "pranavatreya-uc-berkeley"
 PROJECT = "droid-transition-annotation"
 METRIC_NAME = re.compile(r"metrics_step_([0-9]+)_to_step_([0-9]+)\.txt")
+EVAL_NAME = re.compile(r"eval_step_([0-9]+)\.txt")
 
 
 def cloud_rows(name, cache):
@@ -39,8 +40,9 @@ def cloud_rows(name, cache):
     rows = {}
     covered = -1
     for blob in b.list_blobs(prefix=pref):
-        match = METRIC_NAME.fullmatch(blob.name[len(pref) :])
-        if not match:
+        filename = blob.name[len(pref) :]
+        match = METRIC_NAME.fullmatch(filename)
+        if not match and not EVAL_NAME.fullmatch(filename):
             continue
         if not blob.size or blob.size > 25_000_000:
             raise ValueError("Unexpected metrics file size")
@@ -53,26 +55,9 @@ def cloud_rows(name, cache):
                 ),
             )
         for line in dest.read_text().splitlines():
-            r = json.loads(line)
-            step = int(r.pop("step"))
-            if r.pop("run_name") != name:
-                raise ValueError("Run-name mismatch in metrics")
-            vals = {
-                k: v
-                for k, v in r.items()
-                if isinstance(v, (int, float)) and not isinstance(v, bool)
-            }
-            if not all(math.isfinite(v) for v in vals.values()):
-                raise ValueError("Nonfinite production metric")
-            for mode in (0, 1):
-                group = {
-                    k: v
-                    for k, v in vals.items()
-                    if k.startswith("evaluation/") == bool(mode)
-                }
-                if group:
-                    rows.setdefault((step, mode), {}).update(group)
-        covered = max(covered, int(match[2]))
+            extract(rows, json.loads(line), name)
+        if match:
+            covered = max(covered, int(match[2]))
     return rows, covered
 
 
@@ -105,6 +90,7 @@ if __name__ == "__main__":
     run = None
     while True:
         rows, end = cloud_rows(a.name, a.cache)
+        finished = end == m["steps"] - 1 and (end, 1) in rows
         if rows and run is None:
             owner()
             import wandb
@@ -133,12 +119,12 @@ if __name__ == "__main__":
         for (step, mode), values in sorted(rows.items()):
             # Hold back the most recent file: a late eval at the same train step
             # can be flushed in the next file. Explicit monotonically unique IDs resume safely.
-            if end != m["steps"] - 1 and step > end - 10:
+            if not finished and step > end - 10:
                 continue
             ordinal = 2 * step + mode
             if ordinal >= run.step:
                 run.log({"optimizer_step": step + 1, **values}, step=ordinal)
-        if run and end == m["steps"] - 1:
+        if run and finished:
             run.finish()
             break
         time.sleep(a.period)

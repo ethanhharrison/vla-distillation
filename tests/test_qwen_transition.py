@@ -13,6 +13,38 @@ from pipeline.qwen_transition.example import (
 
 
 class InputTests(unittest.TestCase):
+    def test_final_eval_cannot_replace_train_metrics(self):
+        import json
+        from pathlib import Path
+        from types import SimpleNamespace
+        from pipeline.qwen_transition.metrics_io import extract, split_eval_upload
+
+        data = {}
+
+        def put(uri, filename):
+            data[uri] = json.loads(Path(filename).read_text())
+
+        def prepare(metrics, step, name):
+            return {"step": step, "run_name": name, **metrics["scalar"]}
+
+        def native(logger, metrics, step, kind):
+            data["train"] = prepare(metrics, step, logger.config.run_name)
+
+        logger = SimpleNamespace(
+            config=SimpleNamespace(run_name="unit", metrics_dir="gs://same/")
+        )
+        write = split_eval_upload(native, prepare, put)
+        write(logger, {"scalar": {"learning/loss": 1.1}}, 9, "train")
+        write(logger, {"scalar": {"eval/avg_loss": 9.0}}, 9, "running_eval")
+        write(logger, {"scalar": {"eval/avg_loss": 1.2}}, 9, "eval")
+        self.assertEqual(set(data), {"train", "gs://same/eval_step_000009.txt"})
+        rows = {}
+        for values in data.values():
+            extract(rows, values, "unit")
+        self.assertEqual(
+            rows, {(9, 0): {"learning/loss": 1.1}, (9, 1): {"eval/avg_loss": 1.2}}
+        )
+
     def test_forward_and_backward_attention_tiles_divide_actual_context(self):
         from pipeline.qwen_transition.train import splash_tiles
 
