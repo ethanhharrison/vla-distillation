@@ -78,3 +78,11 @@ Python selected via `PYTHON` to build from committed source and smoke-test that
 exact tarball. The process writing gate files is **JAX process zero**, not
 necessarily TPU VM worker zero. A production grant, frozen final manifest,
 and matching real-data qualification are all independently required.
+
+`tests/verify_qwen_checkpoints.py` exercises the same MaxText/Orbax milestone
+callback on CPU using a tiny NNX model and AdamW. It produces exactly four
+full-state saves, reopens the checkpointer at the one-epoch boundary, restores
+into a differently initialized model, and reaches bit-identical parameters,
+optimizer moments and step counter versus uninterrupted training. The separate
+`tests/verify_qwen_loader.py` checks the real four-view input order after seeking
+to a restored update.
