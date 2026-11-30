@@ -182,6 +182,8 @@ def submit_one(api, root, c):
             if (
                 job.input_file_id == state["file_id"]
                 and (job.metadata or {}).get("transition_sha") == c["sha256"]
+                and int((job.metadata or {}).get("attempt", 0))
+                == state.get("attempt", 0)
             ):
                 state.update(batch_id=job.id, status=job.status)
                 save(receipt, state)
@@ -193,13 +195,18 @@ def submit_one(api, root, c):
         )
     state["attempted"] = True
     save(receipt, state)
+    attempt = state.get("attempt", 0)
+    suffix = f"-{attempt}" if attempt else ""
     try:
         job = api.batches.create(
             input_file_id=state["file_id"],
             endpoint=ENDPOINT,
             completion_window="24h",
-            metadata={"transition_sha": c["sha256"]},
-            extra_headers={"Idempotency-Key": "transition-" + c["sha256"]},
+            metadata={
+                "transition_sha": c["sha256"],
+                **({"attempt": str(attempt)} if attempt else {}),
+            },
+            extra_headers={"Idempotency-Key": "transition-" + c["sha256"] + suffix},
         )
     except APIStatusError as exc:
         if exc.status_code in (400, 401, 403, 404, 413, 422, 429):

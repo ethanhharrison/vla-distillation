@@ -1,0 +1,514 @@
+"""Prepare, reserve, submit and reconcile Terra Batch files. No sync inference fallback."""
+
+import argparse
+import base64
+import gzip
+import hashlib
+import io
+import json
+import os
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from openai import NotFoundError, OpenAI
+from PIL import Image
+
+from . import batch
+from .budget import CAP, MARGIN, MAX_OUTPUT, MODEL, Ledger, NoRoom, charge, upper
+from .common import digest, lines, save, save_lines
+from .corpus import build_pack, packs_path
+from .data import SLOTS
+from .metering import reconcile
+from .request import Prompt, unpack
+
+
+def encode(row):
+    meta = json.loads(row["provenance"])
+    content, sizes = [], []
+    for slot in SLOTS:
+        jpeg = row[slot]
+        if hashlib.sha256(jpeg).hexdigest() != meta["jpeg_sha256"][slot]:
+            raise ValueError(f"JPEG checksum mismatch in {row['id']}/{slot}")
+        with Image.open(io.BytesIO(jpeg)) as im:
+            if im.format != "JPEG" or im.getexif().get(274, 1) != 1:
+                raise ValueError("Unexpected image format or EXIF orientation")
+            sizes.append(im.size)
+        content += [
+            {"type": "input_text", "text": slot.replace("_", " ").upper()},
+            {
+                "type": "input_image",
+                "detail": "high",
+                "image_url": "data:image/jpeg;base64,"
+                + base64.b64encode(jpeg).decode("ascii"),
+            },
+        ]
+    return meta, {"role": "user", "content": content}, sizes
+
+
+def ceiling(api, ledger, protocol, sizes, body):
+    # The published image tokenization depends on geometry/detail, not pixels.
+    # Schema, every text token and all eight fixed support images are held constant.
+    key = digest([protocol, sizes])
+    entry = ledger.db.execute(
+        "SELECT ceiling FROM shapes WHERE protocol=?", (key,)
+    ).fetchone()
+    if entry:
+        return entry[0]
+    keys = ("model", "instructions", "input", "reasoning", "text")
+    count = api.responses.input_tokens.count(**{k: body[k] for k in keys}).input_tokens
+    limit = count + 128  # Extra headroom for rounding/message framing.
+    upper(limit)
+    ledger.db.execute("INSERT INTO shapes VALUES(?,?)", (key, limit))
+    return limit
+
+
+def prepare(root, n, api, ledger, prompt, protocol, remaining=None):
+    import pyarrow.parquet as pq
+
+    spool = root / "spool" / f"{n:06d}"
+    if (spool / "manifest.json").exists():
+        return spool, json.loads((spool / "manifest.json").read_text())
+    path = packs_path(root / "packs", n)
+    if not path.is_file():
+        build_pack((root / "catalog.sqlite", root / "packs", n))
+    mapping = []
+    cost = 0
+    sidset = set()
+    spool.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=spool, delete=False) as tmp:
+        temporary = Path(tmp.name)
+        try:
+            for row in pq.read_table(path).to_pylist():
+                meta, query, sizes = encode(row)
+                body = prompt.body_with_turn(meta["identity"], query, MODEL)
+                body["max_output_tokens"] = MAX_OUTPUT
+                bound = ceiling(api, ledger, protocol, sizes, body)
+                if remaining is not None and cost + upper(bound) > remaining:
+                    break
+                if row["id"] in sidset:
+                    raise ValueError("Duplicate sample in pack")
+                sidset.add(row["id"])
+                rid = f"dt1-{row['id']}"
+                request = dict(
+                    custom_id=rid, method="POST", url=batch.ENDPOINT, body=body
+                )
+                tmp.write((json.dumps(request, separators=(",", ":")) + "\n").encode())
+                mapping.append(
+                    dict(custom_id=rid, sample_id=row["id"], input_bound=bound)
+                )
+                cost += upper(bound)
+            if tmp.tell() > 190_000_000:
+                raise ValueError("Pack exceeds upload size limit")
+            if not mapping:
+                raise NoRoom("Cannot fund another example")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    filename = "requests.jsonl"
+    p = spool / filename
+    os.replace(temporary, p)
+    save_lines(p.with_suffix(".map"), mapping)
+
+    def sha(f):
+        with f.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    chunk = {
+        "file": filename,
+        "sha256": sha(p),
+        "map_sha256": sha(p.with_suffix(".map")),
+        "count": len(mapping),
+        "reservation": cost,
+        "bytes": p.stat().st_size,
+        "protocol": protocol,
+    }
+    save(spool / "manifest.json", chunk)
+    return spool, chunk
+
+
+def collect(root, n, api, ledger):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    spool = root / "spool" / f"{n:06d}"
+    c = json.loads((spool / "manifest.json").read_text())
+    local = root / "labels" / f"{n:06d}" / "receipt.json"
+    if local.exists():
+        prior = json.loads(local.read_text())
+        if prior["input_sha"] != c["sha256"]:
+            raise ValueError("Bad collection receipt")
+        ledger.settle(n, c["sha256"], prior["accounted_nano"], prior["valid"])
+        reconcile(root, n, ledger)
+        (spool / c["file"]).unlink(missing_ok=True)
+        return "settled"
+    receipt = batch.receipt_path(spool, c)
+    if not receipt.exists() or not json.loads(receipt.read_text()).get("batch_id"):
+        return "ready"
+    state = json.loads(receipt.read_text())
+    job = api.batches.retrieve(state["batch_id"])
+    if job.status not in batch.TERMINAL:
+        return job.status
+    if job.status == "failed" and not job.in_progress_at and not job.output_file_id:
+        save(spool / ("failed-" + job.id + ".json"), job.model_dump(mode="json"))
+        errors = {e.code for e in (job.errors.data if job.errors else [])}
+        counts = job.request_counts
+        if (
+            errors
+            and errors
+            <= {
+                "token_limit_exceeded",
+                "queue_limit_exceeded",
+                "batch_queue_limit_exceeded",
+            }
+            and (counts is None or counts.completed == 0 and counts.failed == 0)
+            and not job.error_file_id
+        ):
+            # The provider explicitly rejected admission before running any request.
+            # Keep the original reservation; a new attempt may reuse that input file.
+            attempt = state.get("attempt", 0) + 1
+            save(
+                receipt,
+                dict(
+                    file_id=state["file_id"],
+                    sha256=c["sha256"],
+                    attempt=attempt,
+                    retry_after=time.time() + min(900, 60 * 2 ** min(attempt, 4)),
+                ),
+            )
+            return "capacity_rejected"
+        raise RuntimeError(f"Provider rejected batch {job.id}; see {spool}/failed.json")
+    p = batch.validate_chunk(spool, c)
+    mapping = {r["custom_id"]: r for r in lines(p.with_suffix(".map"))}
+    if len(mapping) != c["count"]:
+        raise ValueError("Corrupt request map")
+    out = root / "labels" / f"{n:06d}"
+    out.mkdir(parents=True, exist_ok=True)
+    dest = out / "responses.jsonl.gz"
+    tmp = dest.with_suffix(".partial")
+    if not dest.exists():
+        with gzip.open(tmp, "wt") as raw:
+            for fid in (job.output_file_id, job.error_file_id):
+                if not fid:
+                    continue
+                with api.files.with_streaming_response.content(fid) as resp:
+                    for line in resp.iter_lines():
+                        if line:
+                            raw.write(line + "\n")
+        os.replace(tmp, dest)
+    results = {}
+    money = 0
+    errors = []
+    seen = set()
+    with gzip.open(dest, "rt") as raw:
+        for line in raw:
+            r = json.loads(line)
+            rid = r["custom_id"]
+            if rid not in mapping or rid in seen:
+                raise ValueError("Foreign/duplicate response")
+            seen.add(rid)
+            body = (r.get("response") or {}).get("body") or {}
+            if isinstance(body, str):
+                body = {}
+            money += charge(body.get("usage"), mapping[rid]["input_bound"])
+            try:
+                if (r.get("response") or {}).get("status_code") != 200 or body[
+                    "model"
+                ] != MODEL:
+                    raise ValueError("Unexpected response or model")
+                results[mapping[rid]["sample_id"]] = unpack(body)
+            except (KeyError, ValueError, TypeError) as exc:
+                errors.append(dict(id=mapping[rid]["sample_id"], reason=str(exc)))
+    for rid in mapping.keys() - seen:
+        money += upper(mapping[rid]["input_bound"])
+        errors.append(
+            dict(
+                id=mapping[rid]["sample_id"], reason="no usage reported: " + job.status
+            )
+        )
+    rows = pq.read_table(packs_path(root / "packs", n)).to_pylist()
+    annotations = []
+    joint = []
+    for r in rows:
+        result = results.pop(r["id"], None)
+        if result is None:
+            continue
+        label = dict(
+            id=r["id"],
+            seq=r["seq"],
+            fold=r["fold"],
+            source=r["source"],
+            provenance=json.loads(r["provenance"]),
+            **result,
+            batch_id=job.id,
+            protocol=c["protocol"],
+        )
+        annotations.append(label)
+        joint.append(
+            {
+                **r,
+                "answer": json.dumps(
+                    result["label"], ensure_ascii=False, separators=(",", ":")
+                ),
+            }
+        )
+    if results or len(annotations) + len(errors) != len(mapping):
+        raise ValueError("Incomplete join")
+    save_lines(out / "labels.jsonl", annotations)
+    save_lines(out / "errors.jsonl", errors)
+    if joint:
+        artifact = out / "labeled.parquet"
+        partial = artifact.with_suffix(".partial")
+        pq.write_table(
+            pa.Table.from_pylist(joint),
+            partial,
+            compression="zstd",
+            row_group_size=16,
+            use_dictionary=["source", "fold"],
+            write_statistics=["seq", "source", "fold"],
+        )
+        os.replace(partial, artifact)
+    save(
+        out / "receipt.json",
+        dict(
+            job=job.model_dump(mode="json"),
+            count=len(mapping),
+            valid=len(annotations),
+            accounted_nano=money,
+            input_sha=c["sha256"],
+            protocol=c["protocol"],
+        ),
+    )
+    ledger.settle(n, c["sha256"], money, len(annotations))
+    reconcile(root, n, ledger)
+    # Input can be regenerated exactly from the durable pack; keep receipts and maps.
+    p.unlink(missing_ok=True)
+    return "settled"
+
+
+def pace(root, ledger, active, window):
+    if not window:
+        return active, active
+    begin = root / "paced-start.json"
+    if not begin.exists():
+        n = ledger.db.execute("SELECT coalesce(max(num),-1)+1 FROM jobs").fetchone()[0]
+        save(begin, {"first": n})
+    since = json.loads(begin.read_text())["first"]
+    recent = ledger.db.execute(
+        "SELECT valid,total FROM jobs WHERE num>=? AND settled IS NOT NULL ORDER BY num DESC LIMIT 12",
+        (since,),
+    ).fetchall()
+    strict = len(recent) < 3 or sum(v for v, _ in recent) < 0.985 * sum(
+        t for _, t in recent
+    )
+    available = (
+        min(3, active) - ledger.recently_finished(window)
+        if strict
+        else min(active, 6 if len(recent) < 9 else 10)
+    )
+    # Leave clearance below 1,000 requests/minute. Batch execution times vary,
+    # so go back to the conservative slot limit if the recent acceptance rate drops.
+    marker = root / "last-admission.json"
+    interval = 24 if strict else 20
+    free = int(not marker.exists() or time.time() - marker.stat().st_mtime >= interval)
+    return max(0, available), free
+
+
+def drive(root, active, parallel, poll, job_limit, rate_window=0):
+    from .request import PROMPT, SCHEMA
+
+    if not 1 <= parallel <= active:
+        raise ValueError("Invalid concurrency")
+    (root / "packs").mkdir(parents=True, exist_ok=True)
+    (root / "spool").mkdir(exist_ok=True)
+    with (
+        batch.lock(root / "spool"),
+        OpenAI(base_url="https://api.openai.com/v1", max_retries=0, timeout=180) as api,
+    ):
+        fmap = batch.stage_support(
+            api, root / "support", root / "support_api" / "files.json"
+        )
+        prompt = Prompt(root / "support", file_ids=fmap)
+        protocol = digest(
+            [
+                MODEL,
+                PROMPT,
+                SCHEMA,
+                prompt.prefix,
+                MAX_OUTPUT,
+                "low",
+                list(SLOTS),
+                "high",
+            ]
+        )
+        ledger = Ledger(root / "budget.sqlite")
+        clean_cursor = 0
+        while True:
+            # First keep locally and regionally verified labels; only then release
+            # the campaign's own provider-side input uploads to avoid file quota.
+            for _ in range(64):
+                archived = root / "labels" / f"{clean_cursor:06d}" / "archive.json"
+                if not archived.is_file():
+                    break
+                sp = root / "spool" / f"{clean_cursor:06d}"
+                if not (sp / "upload-released.json").is_file():
+                    c = json.loads((sp / "manifest.json").read_text())
+                    receipt = json.loads(batch.receipt_path(sp, c).read_text())
+                    completed = json.loads(
+                        (archived.parent / "receipt.json").read_text()
+                    )
+                    if (
+                        completed["job"]["input_file_id"] != receipt["file_id"]
+                        or completed["job"]["id"] != receipt["batch_id"]
+                    ):
+                        raise ValueError(
+                            "Refusing to release unmatched provider upload"
+                        )
+                    try:
+                        api.files.delete(receipt["file_id"])
+                    except NotFoundError:
+                        pass
+                    save(
+                        sp / "upload-released.json",
+                        {
+                            "file_id": receipt["file_id"],
+                            "batch_id": receipt["batch_id"],
+                        },
+                    )
+                clean_cursor += 1
+            pending = [
+                x[0]
+                for x in ledger.db.execute(
+                    "SELECT num FROM jobs WHERE settled IS NULL ORDER BY num"
+                )
+            ]
+
+            def poll_job(n):
+                # Each thread owns its own SQLite connection; settlements use BEGIN IMMEDIATE.
+                local_ledger = Ledger(root / "budget.sqlite")
+                try:
+                    return collect(root, n, api, local_ledger)
+                finally:
+                    local_ledger.db.close()
+
+            with ThreadPoolExecutor(parallel) as pool:
+                states = list(pool.map(poll_job, pending))
+            running = sum(
+                x not in ("ready", "capacity_rejected", "settled") for x in states
+            )
+            available, quota = pace(root, ledger, active, rate_window)
+            if "capacity_rejected" in states:
+                active = min(active, max(1, running))
+                save(root / "observed_queue.json", dict(active=active, at=time.time()))
+            before = []
+            for n, status in zip(pending, states, strict=True):
+                if (
+                    status not in ("ready", "capacity_rejected")
+                    or len(before) >= min(active, available) - running
+                    or len(before) >= quota
+                    or (root / "PAUSE_NEW").exists()
+                ):
+                    continue
+                sp = root / "spool" / f"{n:06d}"
+                c = json.loads((sp / "manifest.json").read_text())
+                rp = batch.receipt_path(sp, c)
+                if (
+                    rp.exists()
+                    and json.loads(rp.read_text()).get("retry_after", 0) > time.time()
+                ):
+                    continue
+                before.append((sp, c))
+            if rate_window and before:
+                save(root / "last-admission.json", {"at": time.time()})
+            with ThreadPoolExecutor(parallel) as pool:
+                list(pool.map(lambda item: batch.submit_one(api, *item), before))
+            pending = [
+                x[0]
+                for x in ledger.db.execute("SELECT num FROM jobs WHERE settled IS NULL")
+            ]
+            next_n = ledger.db.execute(
+                "SELECT coalesce(max(num),-1)+1 FROM jobs"
+            ).fetchone()[0]
+            jobs = []
+            stopped = (root / "PAUSE_NEW").exists()
+            stop_n = (
+                next_n
+                if stopped
+                else min(
+                    job_limit,
+                    next_n + min(available, active) - len(pending),
+                    next_n + quota - len(before),
+                )
+            )
+            for n in range(next_n, stop_n):
+                remaining = CAP - MARGIN - ledger.committed()
+                try:
+                    # Finish pending jobs before opening a partial file near the cap.
+                    spool, c = prepare(
+                        root,
+                        n,
+                        api,
+                        ledger,
+                        prompt,
+                        protocol,
+                        remaining if not pending and not jobs else None,
+                    )
+                    ledger.reserve(n, c["sha256"], c["count"], c["reservation"])
+                except NoRoom:
+                    stopped = True
+                    # A prepared file without any reservation was never uploaded.
+                    # The final sub-pack may shrink after pending jobs settle.
+                    orphan = root / "spool" / f"{n:06d}"
+                    if not ledger.db.execute(
+                        "SELECT 1 FROM jobs WHERE num=?", (n,)
+                    ).fetchone():
+                        if (orphan / "jobs").exists():
+                            raise ValueError("Unbudgeted remote attempt")
+                        for fname in (
+                            "manifest.json",
+                            "requests.jsonl",
+                            "requests.map",
+                        ):
+                            (orphan / fname).unlink(missing_ok=True)
+                    break
+                jobs.append((spool, c))
+            if rate_window and jobs:
+                save(root / "last-admission.json", {"at": time.time()})
+            with ThreadPoolExecutor(parallel) as pool:
+                list(pool.map(lambda item: batch.submit_one(api, *item), jobs))
+            stats = ledger.db.execute(
+                "SELECT count(*),sum(total),sum(valid),sum(settled) FROM jobs"
+            ).fetchone()
+            print(
+                "jobs, submitted, valid, accounted nano:",
+                stats,
+                "incl outstanding:",
+                ledger.committed(),
+                flush=True,
+            )
+            if not pending and not jobs and (stopped or next_n >= job_limit):
+                return
+            time.sleep(poll)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("root", type=Path)
+    p.add_argument("--active", type=int, default=4)
+    p.add_argument("--parallel", type=int, default=2)
+    p.add_argument(
+        "--job-limit",
+        type=int,
+        required=True,
+        help="1 for canary; increase only after validation",
+    )
+    p.add_argument("--poll", type=int, default=60)
+    a = p.parse_args()
+    drive(a.root, a.active, a.parallel, max(20, a.poll), a.job_limit)
+
+
+if __name__ == "__main__":
+    main()

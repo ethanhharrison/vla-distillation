@@ -105,12 +105,15 @@ class Prompt:
             )
 
     def body(self, root, row, model):
-        if row["identity"] in self.identities:
+        return self.body_with_turn(row["identity"], turn(root, row), model)
+
+    def body_with_turn(self, identity, query_turn, model):
+        if identity in self.identities:
             raise ValueError("Query is from a support episode")
         return dict(
             model=model,
             instructions=PROMPT,
-            input=[*self.prefix, turn(root, row)],
+            input=[*self.prefix, query_turn],
             reasoning={"effort": "low"},
             text={
                 "format": {

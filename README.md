@@ -11,6 +11,9 @@ retained steps), see [transition labels](pipeline/transition_labels/README.md).
 It supports an offline data plan, a four-example model comparison, and the
 OpenAI Batch API. It never sends the original task instruction.
 
+For the budgeted three-source Terra campaign and four-image Qwen3.6 TPU
+fine-tune, see the [dataset and training runbook](pipeline/qwen_transition/README.md).
+
 ## Project layout
 
 ```

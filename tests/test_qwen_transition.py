@@ -1,0 +1,74 @@
+import unittest
+
+import numpy as np
+
+from pipeline.qwen_transition.dataset import Order
+from pipeline.qwen_transition.example import (
+    HEIGHT,
+    WIDTH,
+    TOKENS_PER_IMAGE,
+    image_positions,
+    patch_layout,
+)
+
+
+class InputTests(unittest.TestCase):
+    def test_epoch_and_half_coverage(self):
+        for n in (1, 239, 256, 511, 512, 513, 19_721, 137_397):
+            order = Order(n)
+            expected = [(n + 1) // 2, n // 2] * 2
+            totals = [0] * 4
+            for lane in range(order.batch):
+                count = order.offsets[lane + 1] - order.offsets[lane]
+                for epoch in (0, 1):
+                    actual = []
+                    p = order.epoch(lane, epoch)
+                    for j in range(
+                        epoch * 2 * order.half_steps, (epoch + 1) * 2 * order.half_steps
+                    ):
+                        x = order.entry(lane, j, p)
+                        if x is not None:
+                            actual.append(x)
+                            totals[j // order.half_steps] += 1
+                    self.assertEqual(sorted(actual), list(range(count)))
+            self.assertEqual(totals, expected)
+
+    def test_patch_order_matches_physical_pixels(self):
+        rng = np.random.default_rng(7)
+        raw = rng.integers(0, 256, (2, 4, HEIGHT, WIDTH, 3), dtype=np.uint8)
+        result = patch_layout(raw, np).reshape(
+            2, 4, HEIGHT // 32, WIDTH // 32, 2, 2, 3, 2, 16, 16
+        )
+        np.testing.assert_array_equal(
+            result[:, :, :, :, :, :, :, 0], result[:, :, :, :, :, :, :, 1]
+        )
+        for b, i, y, x, c in [
+            (0, 2, 0, 0, 1),
+            (1, 3, 175, 255, 2),
+            (1, 0, 287, 511, 0),
+        ]:
+            self.assertAlmostEqual(
+                result[
+                    b,
+                    i,
+                    y // 32,
+                    x // 32,
+                    y % 32 // 16,
+                    x % 32 // 16,
+                    c,
+                    0,
+                    y % 16,
+                    x % 16,
+                ],
+                float(raw[b, i, y, x, c]) / 127.5 - 1,
+                places=6,
+            )
+
+    def test_image_positions(self):
+        ids = [1, 2] + [17] * TOKENS_PER_IMAGE + [3, 4] + [17] * TOKENS_PER_IMAGE + [5]
+        p = image_positions(ids, 17)
+        np.testing.assert_array_equal(p[2], [2, 2, 2])
+        np.testing.assert_array_equal(p[2 + TOKENS_PER_IMAGE - 1], [2, 10, 17])
+        np.testing.assert_array_equal(p[-1], [36, 36, 36])
+        with self.assertRaises(ValueError):
+            image_positions([17, 17], 17)
