@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +19,7 @@ from PIL import Image
 from . import batch
 from .budget import CAP, MARGIN, MAX_OUTPUT, MODEL, Ledger, NoRoom, charge, upper
 from .common import digest, lines, save, save_lines
-from .corpus import build_pack, packs_path
+from .corpus import build_pack, min_headroom, packs_path
 from .data import SLOTS
 from .metering import reconcile
 from .request import Prompt, unpack
@@ -333,6 +334,16 @@ def pace(root, ledger, active, window):
             target = 40
         elif age >= 10 * 60 and good >= 60:
             target = max(target, 24)
+    if active > 80 and target == 80 and age >= 2 * 3600:
+        # Keep a deeper queue only after sustained clean service. New provider
+        # files are still spaced by >=30s. A slow provider must not induce a burst.
+        large = root / "deep-queue-start.json"
+        if good >= 900 and sum(c > 0 for c, _ in recent) >= 10:
+            target = 160
+            if not large.exists():
+                save(large, {"at": time.time()})
+            elif time.time() - large.stat().st_mtime >= 90 * 60:
+                target = 240
     available = (
         min(3, active) - ledger.recently_finished(window)
         if strict
@@ -388,6 +399,21 @@ def release_archived_inputs(root, ledger, api, seen):
             break
 
 
+def poll_snapshot(pending, poll_job, parallel, cache):
+    now = time.monotonic()
+    ttl = min(120, max(20, len(pending) // 2))
+    due = [n for n in pending if n not in cache or now - cache[n][0] >= ttl]
+    live = {n: cache[n][1] for n in pending if n in cache}
+    with ThreadPoolExecutor(parallel) as pool:
+        live.update(zip(due, pool.map(poll_job, due), strict=True))
+    for n in due:
+        if live[n] in ("in_progress", "validating", "finalizing", "tail"):
+            cache[n] = (now, live[n])
+        else:
+            cache.pop(n, None)
+    return [live[n] for n in pending]
+
+
 def drive(root, active, parallel, poll, job_limit, rate_window=0):
     from .request import PROMPT, SCHEMA
 
@@ -417,6 +443,7 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
         )
         ledger = Ledger(root / "budget.sqlite")
         cleaned = set()
+        polled = {}
         while True:
             # First keep locally and regionally verified labels; only then release
             # the campaign's own provider-side input uploads to avoid file quota.
@@ -436,8 +463,7 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 finally:
                     local_ledger.db.close()
 
-            with ThreadPoolExecutor(parallel) as pool:
-                states = list(pool.map(poll_job, pending))
+            states = poll_snapshot(pending, poll_job, parallel, polled)
             running = sum(
                 x not in ("ready", "capacity_rejected", "settled") for x in states
             )
@@ -481,9 +507,12 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
             ).fetchone()[0]
             jobs = []
             stopped = (root / "PAUSE_NEW").exists()
+            # A shared volume can fill independently of the campaign. Continue
+            # reconciling/archiving open jobs but do not create new large spools.
+            disk_ok = shutil.disk_usage(root).free >= min_headroom(root) + (10 << 30)
             stop_n = (
                 next_n
-                if stopped
+                if stopped or not disk_ok
                 else min(
                     job_limit,
                     next_n + min(available, active) - len(pending) + tail_credit,

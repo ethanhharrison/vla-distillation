@@ -16,6 +16,30 @@ from pipeline.transition_labels.metering import unused
 
 
 class SpendingTest(unittest.TestCase):
+    def test_long_running_jobs_do_not_saturate_the_status_endpoint(self):
+        from unittest.mock import patch
+        from pipeline.transition_labels.campaign import poll_snapshot
+
+        cache, calls = {}, []
+
+        def poll(n):
+            calls.append(n)
+            return {1: "in_progress", 2: "ready", 3: "settled"}[n]
+
+        with patch("time.monotonic", return_value=99):
+            self.assertEqual(
+                poll_snapshot([2, 1], poll, 1, cache), ["ready", "in_progress"]
+            )
+        with patch("time.monotonic", return_value=100):
+            self.assertEqual(
+                poll_snapshot([1, 2, 3], poll, 1, cache),
+                ["in_progress", "ready", "settled"],
+            )
+        self.assertEqual(calls, [2, 1, 2, 3])
+        with patch("time.monotonic", return_value=220):
+            self.assertEqual(poll_snapshot([1], poll, 1, cache), ["in_progress"])
+        self.assertEqual(calls[-1], 1)
+
     def test_archived_input_release_is_out_of_order_and_identity_checked(self):
         from types import SimpleNamespace
         from pipeline.transition_labels.campaign import release_archived_inputs
@@ -78,8 +102,18 @@ class SpendingTest(unittest.TestCase):
             )
             os.utime(root / "paced-start.json", (then - 3600, then - 3600))
             self.assertEqual(pace(root, ledger, 80, 65), (80, 0))
+            ledger.db.executemany(
+                "INSERT INTO progress VALUES (?,100,0)", [(i,) for i in range(6, 12)]
+            )
+            earlier = time.time() - 3 * 3600
+            os.utime(root / "paced-start.json", (earlier, earlier))
+            self.assertEqual(pace(root, ledger, 240, 65), (160, 0))
+            os.utime(root / "deep-queue-start.json", (earlier, earlier))
+            self.assertEqual(pace(root, ledger, 240, 65), (240, 0))
+            self.assertEqual(pace(root, ledger, 100, 65), (100, 0))
             ledger.db.execute("UPDATE progress SET failed=40 WHERE num=1")
             self.assertEqual(pace(root, ledger, 40, 65), (3, 0))
+            self.assertEqual(pace(root, ledger, 240, 65), (3, 0))
 
     def test_release_requires_independent_meter_and_explicit_rejection(self):
         rows = [
