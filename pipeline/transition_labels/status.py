@@ -17,6 +17,14 @@ def report(root):
     refund = db.execute(
         "SELECT coalesce(sum(released),0) FROM release_proofs"
     ).fetchone()[0]
+    has_routes = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='flex_routes' AND type='table'"
+    ).fetchone()
+    flex = (
+        db.execute("SELECT count(*) FROM flex_routes").fetchone()[0]
+        if has_routes
+        else 0
+    )
     # Take only the receipt set represented in this particular ledger snapshot.
     complete = db.execute(
         "SELECT num,valid FROM jobs WHERE settled IS NOT NULL ORDER BY num"
@@ -51,7 +59,9 @@ def report(root):
         if (p / "archive.json").exists():
             archived += count
     return dict(
-        batch_files=jobs,
+        funded_packs=jobs,
+        batch_files=jobs - flex,
+        flex_packs=flex,
         requested_or_reserved=total,
         valid_labels=valid,
         cloud_verified_labels=archived,

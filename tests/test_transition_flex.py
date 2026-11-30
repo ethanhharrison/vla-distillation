@@ -40,6 +40,38 @@ def response(rid, tier="flex"):
 
 
 class DirectTest(unittest.TestCase):
+    def test_distinct_limits_require_current_project_headroom(self):
+        ctrl = Controller()
+        ctrl.ok = 299
+        h = {}
+        for k, v in (
+            ("requests", 15000),
+            ("tokens", 40000000),
+            ("input-images", 250000),
+        ):
+            h["x-ratelimit-limit-" + k] = str(v)
+            h["x-ratelimit-remaining-" + k] = str(v - 12)
+        self.assertFalse(ctrl.separate(1000))
+        ctrl.observe(response("a"), h, 1, 1000)
+        self.assertTrue(ctrl.separate(1001))
+        self.assertFalse(ctrl.separate(1060))
+        with tempfile.TemporaryDirectory() as d:
+            led = Ledger(Path(d) / "db")
+            for _ in range(3):
+                self.assertTrue(
+                    led.admit("batch", 240, 100, distinct=True, batch_limit=840)
+                )
+            self.assertTrue(
+                led.admit("flex", 200, 100, distinct=True, direct_limit=900)
+            )
+            self.assertFalse(led.admit("flex", 1, 100))
+            self.assertTrue(
+                led.admit("flex", 200, 100, distinct=True, direct_limit=900)
+            )
+            self.assertFalse(
+                led.admit("batch", 240, 100, distinct=True, batch_limit=840)
+            )
+
     def test_per_request_capacity_signal_does_not_suspend_unrelated_healthy_work(self):
         ctrl = Controller()
         for i in range(20):

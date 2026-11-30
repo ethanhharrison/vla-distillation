@@ -112,7 +112,16 @@ class Ledger:
             (time.time() - window,),
         ).fetchone()[0]
 
-    def admit(self, route, rows, now=None, *, direct_limit=680, batch_limit=920):
+    def admit(
+        self,
+        route,
+        rows,
+        now=None,
+        *,
+        direct_limit=680,
+        batch_limit=920,
+        distinct=False,
+    ):
         """Rolling 60s wire budget shared by all transports in this project."""
         if route not in ("batch", "flex") or not 1 <= rows <= 240:
             raise ValueError("Invalid wire admission")
@@ -123,8 +132,11 @@ class Ledger:
                 "SELECT coalesce(sum(rows),0),coalesce(sum(CASE WHEN route='flex' THEN rows ELSE 0 END),0) FROM admissions"
             ).fetchone()
             if (
-                both + rows > 920
-                or (route == "flex" and direct + rows > min(680, direct_limit))
+                both + rows > (1700 if distinct else 920)
+                or (
+                    route == "flex"
+                    and direct + rows > min(900 if distinct else 680, direct_limit)
+                )
                 or (route == "batch" and both - direct + rows > min(920, batch_limit))
             ):
                 return False

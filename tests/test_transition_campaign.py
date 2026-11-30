@@ -16,6 +16,13 @@ from pipeline.transition_labels.metering import unused
 
 
 class SpendingTest(unittest.TestCase):
+    def test_idle_direct_capacity_does_not_throttle_batch(self):
+        from pipeline.transition_labels.campaign import batch_headroom
+
+        self.assertGreaterEqual(batch_headroom(100, 680), 720)
+        self.assertEqual(batch_headroom(650, 680), 240)
+        self.assertEqual(batch_headroom(0, 0), 920)
+
     def test_only_reproducible_inputs_can_be_released_from_scratch(self):
         from pipeline.transition_labels import spool_io
         from pipeline.transition_labels.common import save

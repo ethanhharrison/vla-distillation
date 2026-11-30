@@ -491,6 +491,12 @@ def poll_snapshot(pending, poll_job, parallel, cache):
     return [live[n] for n in pending]
 
 
+def batch_headroom(recent_direct, advertised):
+    # Leave room for direct demand to grow, not for an idle advertised maximum.
+    # The atomic joint limiter still protects the full 60s window.
+    return max(240, 920 - min(advertised, (5 * recent_direct + 3) // 4 + 30))
+
+
 def drive(root, active, parallel, poll, job_limit, rate_window=0):
     from .request import PROMPT, SCHEMA
 
@@ -534,7 +540,13 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 and not (root / "flex" / "halt.json").exists()
                 else {}
             )
-            batch_rpm = max(240, 920 - direct_health.get("direct_rpm", 0))
+            direct_recent = ledger.db.execute(
+                "SELECT coalesce(sum(rows),0) FROM admissions WHERE route='flex' AND at>?",
+                (time.time() - 60,),
+            ).fetchone()[0]
+            batch_rpm = batch_headroom(
+                direct_recent, direct_health.get("direct_rpm", 0)
+            )
             pending = [x[0] for x in ledger.db.execute(open_batch + " ORDER BY num")]
 
             def poll_job(n):
@@ -555,6 +567,19 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
             tail_credit = tails - (tails * 8 + 239) // 240
             running -= tail_credit
             available, quota = pace(root, ledger, active, rate_window)
+            stop_distinct = root / "flex" / "shared-quota-only.json"
+            distinct = (
+                bool(direct_health.get("distinct_quotas"))
+                and not stop_distinct.exists()
+            )
+            if distinct and available <= 3 and active >= 8:
+                save(
+                    stop_distinct,
+                    {"at": time.time(), "reason": "Batch rejection backoff"},
+                )
+                distinct = False
+            if distinct:
+                batch_rpm = 840
             if "capacity_rejected" in states:
                 active = min(active, max(1, running))
                 save(root / "observed_queue.json", dict(active=active, at=time.time()))
@@ -580,7 +605,12 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 before = [
                     item
                     for item in before
-                    if ledger.admit("batch", item[1]["count"], batch_limit=batch_rpm)
+                    if ledger.admit(
+                        "batch",
+                        item[1]["count"],
+                        batch_limit=batch_rpm,
+                        distinct=distinct,
+                    )
                 ]
             if rate_window and before:
                 save(root / "last-admission.json", {"at": time.time()})
@@ -609,7 +639,13 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 coalesce(sum(rows),0) FROM admissions WHERE at>?""",
                 (time.time() - 60,),
             ).fetchone()
-            ready_slots = max(0, min(batch_rpm - used_batch, 920 - used_all)) // 240
+            ready_slots = (
+                max(
+                    0,
+                    min(batch_rpm - used_batch, (1700 if distinct else 920) - used_all),
+                )
+                // 240
+            )
             quota = min(quota, len(before) + ready_slots)
             stop_n = (
                 next_n
@@ -683,7 +719,12 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 jobs = [
                     item
                     for item in jobs
-                    if ledger.admit("batch", item[1]["count"], batch_limit=batch_rpm)
+                    if ledger.admit(
+                        "batch",
+                        item[1]["count"],
+                        batch_limit=batch_rpm,
+                        distinct=distinct,
+                    )
                 ]
             if rate_window and jobs:
                 save(root / "last-admission.json", {"at": time.time()})

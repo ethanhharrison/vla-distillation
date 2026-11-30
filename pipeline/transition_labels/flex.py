@@ -288,6 +288,14 @@ class Controller:
         self.counts = Counter()
         self.recent = deque(maxlen=40)
         self.last_capacity_backoff = 0.0
+        self.verified_headroom_at = 0.0
+
+    def separate(self, now):
+        return (
+            self.ok >= 300
+            and 0 <= now - self.verified_headroom_at < 60
+            and self.verified_headroom_at > 0
+        )
 
     def observe(self, row, headers, elapsed, now):
         self.latency = (
@@ -313,6 +321,20 @@ class Controller:
             self.ok += 1
             self.clean += 1
             self.counts["ok"] += 1
+            verified = all(
+                str(headers.get("x-ratelimit-limit-" + name, "")).isdigit()
+                and str(headers.get("x-ratelimit-remaining-" + name, "")).isdigit()
+                and int(headers["x-ratelimit-limit-" + name]) >= minimum
+                and int(headers["x-ratelimit-remaining-" + name])
+                >= 0.7 * int(headers["x-ratelimit-limit-" + name])
+                for name, minimum in (
+                    ("requests", 10000),
+                    ("tokens", 40000000),
+                    ("input-images", 120000),
+                )
+            )
+            if verified:
+                self.verified_headroom_at = now
             if self.clean >= max(1, self.width // 2):
                 self.width = min(192, self.width * 2)
                 self.clean = 0
@@ -458,6 +480,14 @@ def run(root):
                         raise
                 ctrl.observe(evidence, headers, elapsed, now)
                 if (
+                    evidence["response"]["status_code"] == 429
+                    and evidence["disposition"] != "resource_unavailable"
+                ):
+                    save(
+                        froot / "shared-quota-only.json",
+                        {"at": now, "reason": "Direct project rate limit"},
+                    )
+                if (
                     evidence["disposition"] == "resource_unavailable"
                     and tries < 5
                     and not ctrl.stop
@@ -477,6 +507,12 @@ def run(root):
                 if pack.counts().get("done", 0) == pack.c["count"]:
                     pack.finish(ledger)
                     del packs[n]
+            distinct = (
+                ctrl.separate(now)
+                and (froot / "ALLOW_DISTINCT_LIMITS").is_file()
+                and not (froot / "shared-quota-only.json").exists()
+            )
+            direct_rpm = 900 if distinct and ctrl.rpm >= 680 else ctrl.rpm
             if now - pulse_at >= 2:
                 active = sum(p.counts().get("done", 0) for p in packs.values())
                 tails = sum(p.next_ready(now) is None for p in packs.values())
@@ -490,7 +526,8 @@ def run(root):
                 h = dict(
                     at=now,
                     target_packs=depth,
-                    direct_rpm=ctrl.rpm if ctrl.ok and not ctrl.stop else 0,
+                    direct_rpm=direct_rpm if ctrl.ok and not ctrl.stop else 0,
+                    distinct_quotas=distinct,
                     width=ctrl.width,
                     inflight=len(pending),
                     pending_packs=len(packs),
@@ -519,7 +556,7 @@ def run(root):
                     while len(pending) < ctrl.width:
                         row = pack.next_ready(now)
                         if not row or not ledger.admit(
-                            "flex", 1, direct_limit=ctrl.rpm
+                            "flex", 1, direct_limit=direct_rpm, distinct=distinct
                         ):
                             break
                         rid, _, prior = row
