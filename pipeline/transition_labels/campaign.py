@@ -642,7 +642,7 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
             ready_slots = (
                 max(
                     0,
-                    min(batch_rpm - used_batch, (1700 if distinct else 920) - used_all),
+                    min(batch_rpm - used_batch, (2200 if distinct else 920) - used_all),
                 )
                 // 240
             )
@@ -666,6 +666,19 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 and not (root / "flex" / "DRAIN").exists()
             ):
                 depth = min(48, direct_health["target_packs"])
+                # Open Batch files can take hours to settle. Don't tie up the
+                # last funds in that queue while a quicker, cheaper worker is
+                # already producing labels. Existing obligations stay reserved.
+                if (
+                    (pending or n_direct)
+                    and depth >= 6
+                    and direct_health.get("direct_rpm", 0) >= 400
+                ):
+                    unfunded = max(0, min(32, depth + 8) - n_direct)
+                    available_money = CAP - MARGIN - ledger.committed()
+                    pack_bound = 240 * upper(5000)
+                    room = max(0, available_money - 2 * unfunded * pack_bound)
+                    routes = routes[: room // pack_bound]
                 if CAP - MARGIN - ledger.committed() > 2 * 240 * upper(5000):
                     routes.extend(["flex"] * min(2, max(0, depth - n_direct)))
             for idx, route in enumerate(routes[: max(0, job_limit - next_n)]):

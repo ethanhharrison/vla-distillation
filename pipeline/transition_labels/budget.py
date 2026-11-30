@@ -132,10 +132,10 @@ class Ledger:
                 "SELECT coalesce(sum(rows),0),coalesce(sum(CASE WHEN route='flex' THEN rows ELSE 0 END),0) FROM admissions"
             ).fetchone()
             if (
-                both + rows > (1700 if distinct else 920)
+                both + rows > (2200 if distinct else 920)
                 or (
                     route == "flex"
-                    and direct + rows > min(900 if distinct else 680, direct_limit)
+                    and direct + rows > min(1400 if distinct else 680, direct_limit)
                 )
                 or (route == "batch" and both - direct + rows > min(920, batch_limit))
             ):

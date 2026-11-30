@@ -9,6 +9,7 @@ from pipeline.transition_labels.budget import MAX_OUTPUT, MODEL, Ledger, charge,
 from pipeline.transition_labels.common import lines, save, save_lines
 from pipeline.transition_labels.corpus import packs_path
 from pipeline.transition_labels.flex import Controller, Pack, failure, reset_seconds
+from pipeline.transition_labels.rate_probe import Probe, STAGES, choose
 from pipeline.transition_labels.request import FIELDS
 
 
@@ -40,6 +41,27 @@ def response(rid, tier="flex"):
 
 
 class DirectTest(unittest.TestCase):
+    def test_rate_probe_compares_valid_completions_and_survives_restart(self):
+        rows = [
+            dict(limit=r, seconds=60, valid=300 + 50 * (r == 1200), errors=800)
+            for r in STAGES
+        ]
+        self.assertEqual(choose(rows)["selected"], 1200)
+        self.assertEqual(choose([{**s, "valid": 300} for s in rows])["selected"], 900)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            probe = Probe(root)
+            (root / "ALLOW_RATE_PROBE").touch()
+            probe.target(100, 0, 0, True)
+            probe.target(145, 10, 25, False)
+            probe.target(340, 40, 66, False)
+            self.assertEqual(
+                probe.rows, [dict(limit=900, at=145, seconds=195, valid=30, errors=41)]
+            )
+            self.assertEqual(Probe(root).target(341, 0, 0, True), 1200)
+            (root / "ALLOW_RATE_PROBE").unlink()
+            self.assertEqual(Probe(root).target(342, 0, 0, True), 900)
+
     def test_distinct_limits_require_current_project_headroom(self):
         ctrl = Controller()
         ctrl.ok = 299
@@ -54,7 +76,17 @@ class DirectTest(unittest.TestCase):
         self.assertFalse(ctrl.separate(1000))
         ctrl.observe(response("a"), h, 1, 1000)
         self.assertTrue(ctrl.separate(1001))
+        self.assertEqual(ctrl.verified_direct_ceiling, 1400)
         self.assertFalse(ctrl.separate(1060))
+        low_images = {
+            **h,
+            "x-ratelimit-limit-input-images": "120000",
+            "x-ratelimit-remaining-input-images": "115000",
+        }
+        ctrl.observe(response("b"), low_images, 1, 1002)
+        self.assertEqual(ctrl.verified_direct_ceiling, 1000)
+        ctrl.observe(response("c"), {**h, "x-ratelimit-remaining-tokens": "0"}, 1, 1003)
+        self.assertFalse(ctrl.separate(1003))
         with tempfile.TemporaryDirectory() as d:
             led = Ledger(Path(d) / "db")
             for _ in range(3):

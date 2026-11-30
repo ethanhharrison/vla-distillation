@@ -19,6 +19,7 @@ from . import batch
 from .budget import Ledger, MAX_OUTPUT, MODEL, charge, upper
 from .campaign import finish_rows
 from .common import lines, save
+from .rate_probe import Probe
 from .request import unpack
 
 
@@ -289,6 +290,7 @@ class Controller:
         self.recent = deque(maxlen=40)
         self.last_capacity_backoff = 0.0
         self.verified_headroom_at = 0.0
+        self.verified_direct_ceiling = 680
 
     def separate(self, now):
         return (
@@ -335,8 +337,16 @@ class Controller:
             )
             if verified:
                 self.verified_headroom_at = now
+                self.verified_direct_ceiling = min(
+                    1400,
+                    int(headers["x-ratelimit-limit-requests"]) // 10,
+                    15 * int(headers["x-ratelimit-limit-tokens"]) // (100 * 4200),
+                    int(headers["x-ratelimit-limit-input-images"]) // (10 * 12),
+                )
+            elif any(k.startswith("x-ratelimit-limit-") for k in headers):
+                self.verified_headroom_at = 0.0
             if self.clean >= max(1, self.width // 2):
-                self.width = min(192, self.width * 2)
+                self.width = min(256, self.width * 2)
                 self.clean = 0
             caps = [680 if self.ok >= 240 else 400 if self.ok >= 48 else 120]
             for name, units in (("requests", 1), ("tokens", 4000)):
@@ -415,6 +425,7 @@ def run(root):
     froot.mkdir(exist_ok=True)
     ledger = Ledger(root / "budget.sqlite")
     ctrl = Controller()
+    probe = Probe(froot)
     packs = {}
     pending = {}
     seen_at = 0.0
@@ -428,10 +439,10 @@ def run(root):
             max_retries=0,
             timeout=httpx.Timeout(600, connect=15),
             http_client=httpx.Client(
-                limits=httpx.Limits(max_connections=200, max_keepalive_connections=160)
+                limits=httpx.Limits(max_connections=260, max_keepalive_connections=220)
             ),
         ) as api,
-        ThreadPoolExecutor(192) as pool,
+        ThreadPoolExecutor(256) as pool,
     ):
         while True:
             now = time.time()
@@ -512,7 +523,11 @@ def run(root):
                 and (froot / "ALLOW_DISTINCT_LIMITS").is_file()
                 and not (froot / "shared-quota-only.json").exists()
             )
-            direct_rpm = 900 if distinct and ctrl.rpm >= 680 else ctrl.rpm
+            healthy = distinct and ctrl.rpm >= 680 and not ctrl.stop
+            target = probe.target(now, ctrl.ok, ctrl.errors, healthy)
+            direct_rpm = (
+                min(target, ctrl.verified_direct_ceiling) if healthy else ctrl.rpm
+            )
             if now - pulse_at >= 2:
                 active = sum(p.counts().get("done", 0) for p in packs.values())
                 tails = sum(p.next_ready(now) is None for p in packs.values())
@@ -528,6 +543,8 @@ def run(root):
                     target_packs=depth,
                     direct_rpm=direct_rpm if ctrl.ok and not ctrl.stop else 0,
                     distinct_quotas=distinct,
+                    probe_stage=len(probe.rows),
+                    probe_ceiling=target,
                     width=ctrl.width,
                     inflight=len(pending),
                     pending_packs=len(packs),
