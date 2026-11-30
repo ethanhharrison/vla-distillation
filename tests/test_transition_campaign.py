@@ -16,6 +16,36 @@ from pipeline.transition_labels.metering import unused
 
 
 class SpendingTest(unittest.TestCase):
+    def test_only_reproducible_inputs_can_be_released_from_scratch(self):
+        from pipeline.transition_labels import spool_io
+        from pipeline.transition_labels.common import save
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            scratch = root / "private"
+            scratch.mkdir(mode=0o700)
+            save(root / "spool-scratch.json", dict(start=10, directory=str(scratch)))
+            self.assertIsNone(spool_io.target(root, 9))
+            target = spool_io.target(root, 10)
+            p = root / "requests.jsonl"
+            tmp = scratch / "new"
+            tmp.write_bytes(b"private")
+            spool_io.install(tmp, p, target)
+            self.assertEqual(p.read_bytes(), b"private")
+            wrong = root / "unrelated"
+            wrong.write_bytes(b"mine")
+            p.unlink()
+            p.symlink_to(wrong)
+            with self.assertRaises(ValueError):
+                spool_io.release(root, 10, p)
+            self.assertTrue(wrong.is_file())
+            self.assertTrue(target.is_file())
+            p.unlink()
+            p.symlink_to(target)
+            spool_io.release(root, 10, p)
+            self.assertFalse(target.exists())
+            self.assertFalse(p.is_symlink())
+
     def test_explicit_cache_changes_only_the_fixed_support_image_metadata(self):
         import copy
         from pipeline.transition_labels.prefix_cache import static_hint

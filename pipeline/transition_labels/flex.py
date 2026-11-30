@@ -325,9 +325,12 @@ class Controller:
         else:
             self.errors += 1
             overloaded = (
-                len(self.recent) >= 8
-                and sum(self.recent) / len(self.recent) > 0.3
-                and now - self.last_capacity_backoff >= 5
+                len(self.recent) >= 16
+                and (
+                    sum(self.recent) / len(self.recent) >= 0.75
+                    or all(list(self.recent)[-10:])
+                )
+                and now - self.last_capacity_backoff >= 10
             )
             if not capacity or overloaded:
                 self.clean = 0
@@ -476,8 +479,13 @@ def run(root):
                     del packs[n]
             if now - pulse_at >= 2:
                 active = sum(p.counts().get("done", 0) for p in packs.values())
+                tails = sum(p.next_ready(now) is None for p in packs.values())
                 depth = (
-                    0 if ctrl.stop else (1 if ctrl.ok < 8 else 3 if ctrl.ok < 96 else 8)
+                    0
+                    if ctrl.stop
+                    else (
+                        1 if ctrl.ok < 8 else 3 if ctrl.ok < 96 else min(48, 6 + tails)
+                    )
                 )
                 h = dict(
                     at=now,
@@ -502,7 +510,11 @@ def run(root):
                 return
             if (root / "campaign-stop.json").exists() and not packs and not pending:
                 return
-            if not ctrl.stop and now >= ctrl.blocked_until:
+            if (
+                not ctrl.stop
+                and not (froot / "DRAIN").exists()
+                and now >= ctrl.blocked_until
+            ):
                 for pack in packs.values():
                     while len(pending) < ctrl.width:
                         row = pack.next_ready(now)

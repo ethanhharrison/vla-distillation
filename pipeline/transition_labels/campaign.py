@@ -23,6 +23,7 @@ from .corpus import build_pack, min_headroom, packs_path
 from .data import SLOTS
 from .metering import reconcile
 from . import prefix_cache
+from . import spool_io
 from .request import Prompt, unpack
 
 
@@ -84,7 +85,10 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None, route="batch
     sidset = set()
     cache_mode = prefix_cache.mode(root, n, route)
     spool.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=spool, delete=False) as tmp:
+    external = spool_io.target(root, n) if route == "batch" else None
+    with tempfile.NamedTemporaryFile(
+        dir=external.parent if external is not None else spool, delete=False
+    ) as tmp:
         temporary = Path(tmp.name)
         try:
             for row in pq.read_table(path).to_pylist():
@@ -130,7 +134,7 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None, route="batch
             raise
     filename = "requests.jsonl"
     p = spool / filename
-    os.replace(temporary, p)
+    spool_io.install(temporary, p, external)
     save_lines(p.with_suffix(".map"), mapping)
 
     def sha(f):
@@ -163,7 +167,7 @@ def collect(root, n, api, ledger):
             raise ValueError("Bad collection receipt")
         ledger.settle(n, c["sha256"], prior["accounted_nano"], prior["valid"])
         reconcile(root, n, ledger)
-        (spool / c["file"]).unlink(missing_ok=True)
+        spool_io.release(root, n, spool / c["file"])
         return "settled"
     receipt = batch.receipt_path(spool, c)
     if not receipt.exists() or not json.loads(receipt.read_text()).get("batch_id"):
@@ -364,7 +368,7 @@ def finish_rows(root, n, ledger, c, job, dest, p):
     if not is_flex:
         reconcile(root, n, ledger)
     # Input can be regenerated exactly from the durable pack; keep receipts and maps.
-    p.unlink(missing_ok=True)
+    spool_io.release(root, n, p)
     return "settled"
 
 
@@ -404,6 +408,17 @@ def pace(root, ledger, active, window):
                 save(large, {"at": time.time()})
             elif time.time() - large.stat().st_mtime >= 90 * 60:
                 target = 240
+    if active > 240 and age >= 2 * 3600 and not strict:
+        health = ledger.db.execute(
+            """SELECT count(*),coalesce(sum(complete),0),coalesce(sum(failed),0) FROM
+            (SELECT complete,failed FROM progress WHERE num>=? AND num NOT IN (SELECT num FROM flex_routes)
+            AND complete+failed>0 ORDER BY num DESC LIMIT 96)""",
+            (since,),
+        ).fetchone()
+        if health[0] >= 48 and health[1] >= 6000 and health[2] == 0:
+            # Bound the wider queue by the paid envelope, free disk,
+            # actual provider admission and rolling RPM, not arbitrary slots.
+            target = active
     available = (
         min(3, active) - ledger.recently_finished(window)
         if strict
@@ -412,8 +427,10 @@ def pace(root, ledger, active, window):
     # Leave clearance below 1,000 requests/minute. Batch execution times vary,
     # so go back to the conservative slot limit if the recent acceptance rate drops.
     marker = root / "last-admission.json"
-    interval = 24 if strict else (8 if target >= 160 else 20)
-    free = int(not marker.exists() or time.time() - marker.stat().st_mtime >= interval)
+    interval = 24 if strict else (2 if target > 240 else 8 if target >= 160 else 20)
+    free = int(
+        not marker.exists() or time.time() - marker.stat().st_mtime >= interval
+    ) * (3 if target > 240 and not strict else 1)
     return max(0, available), free
 
 
@@ -582,6 +599,18 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
             # A shared volume can fill independently of the campaign. Continue
             # reconciling/archiving open jobs but do not create new large spools.
             disk_ok = shutil.disk_usage(root).free >= min_headroom(root) + (10 << 30)
+            external = spool_io.target(root, next_n)
+            if external is not None and shutil.disk_usage(
+                external.parent
+            ).free < 120 * (1 << 30):
+                disk_ok = False
+            used_batch, used_all = ledger.db.execute(
+                """SELECT coalesce(sum(CASE WHEN route='batch' THEN rows ELSE 0 END),0),
+                coalesce(sum(rows),0) FROM admissions WHERE at>?""",
+                (time.time() - 60,),
+            ).fetchone()
+            ready_slots = max(0, min(batch_rpm - used_batch, 920 - used_all)) // 240
+            quota = min(quota, len(before) + ready_slots)
             stop_n = (
                 next_n
                 if stopped or not disk_ok
@@ -593,8 +622,14 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 )
             )
             routes = ["batch"] * max(0, stop_n - next_n)
-            if rate_window and not stopped and disk_ok and direct_health:
-                depth = min(12, direct_health["target_packs"])
+            if (
+                rate_window
+                and not stopped
+                and disk_ok
+                and direct_health
+                and not (root / "flex" / "DRAIN").exists()
+            ):
+                depth = min(48, direct_health["target_packs"])
                 if CAP - MARGIN - ledger.committed() > 2 * 240 * upper(5000):
                     routes.extend(["flex"] * min(2, max(0, depth - n_direct)))
             for idx, route in enumerate(routes[: max(0, job_limit - next_n)]):
@@ -637,7 +672,10 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                             "requests.jsonl",
                             "requests.map",
                         ):
-                            (orphan / fname).unlink(missing_ok=True)
+                            if fname == "requests.jsonl":
+                                spool_io.release(root, n, orphan / fname)
+                            else:
+                                (orphan / fname).unlink(missing_ok=True)
                     break
                 if actual_route == "batch":
                     jobs.append((spool, c))

@@ -15,7 +15,7 @@ from .corpus import PACK
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
-    p.add_argument("--active", type=int, choices=range(1, 241), default=240)
+    p.add_argument("--active", type=int, choices=range(1, 1025), default=900)
     p.add_argument("--parallel", type=int, default=3)
     a = p.parse_args()
     r = a.root
