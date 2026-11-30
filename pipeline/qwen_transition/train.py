@@ -52,7 +52,7 @@ def verify_forward_gate(g, signature, placement, reference_sha):
         g.get("passed") is True
         and g.get("hf_revision") == REVISION
         and g.get("platform") == "tpu"
-        and g.get("batch_protocol") == "two-lanes-in-real-minibatch-v1"
+        and g.get("batch_protocol") == "real-minibatch-causal-v2"
         and g.get("math") == signature
         and g.get("placement") == placement
         and g.get("reference_sha256") == reference_sha
@@ -271,11 +271,29 @@ def integrate(manifest, tok, cache, qualification=None):
     checkpointing.maybe_save_checkpoint = milestones
 
 
-def mix_reference(loader, reference):
-    # Fill two distant global lanes. Other workers retain their real examples.
+def reference_controls(ref, first):
+    ids = ref["inputs"]
+    live = ref["inputs_segmentation"].astype(bool)
+    later = live & (np.arange(len(ids)) > first)
+    if not live[first] or live.all() or len(np.unique(ids[later])) < 2:
+        raise ValueError("Reference must have a real answer suffix and masked padding")
+    suffix, padding = ids.copy(), ids.copy()
+    suffix[later] = np.roll(ids[later], 1)
+    padding[~live] = ids[later][0]
+    if np.array_equal(ids, padding):
+        raise ValueError("Padding control must change the actual input")
+    return {
+        0: ref,
+        BATCH - 1: ref,
+        1: {**ref, "inputs": suffix},
+        BATCH - 2: {**ref, "inputs": padding},
+    }
+
+
+def mix_reference(loader, replacements):
     arrays = loader.host_batch(0)
     keys = ("inputs", "inputs_position", "inputs_segmentation", "images")
-    for lane in (0, BATCH - 1):
+    for lane, reference in replacements.items():
         if lane in loader.lanes:
             i = loader.lanes.index(lane)
             for k in keys:
@@ -335,10 +353,11 @@ def compare(config, gold, report, batch=BATCH, data=None):
         loader = Batches(
             {"files": {"train": files}}, tokenizer, cache, mesh, spec, "train", length
         )
-        inputs = mix_reference(loader, ref_input)
+        controls = reference_controls(ref_input, int(z["positions"][0]))
+        inputs = mix_reference(loader, controls)
         loader.pool.shutdown()
         loader.prefetch.shutdown()
-        lanes = [0, BATCH - 1]
+        lanes = list(controls)
 
     from functools import partial
 
@@ -366,6 +385,27 @@ def compare(config, gold, report, batch=BATCH, data=None):
     r = log_softmax(ref, axis=-1)
     kl = np.sum(np.exp(r) * (r - g), axis=-1)
     tops = np.argmax(got, axis=-1) == np.argmax(ref, axis=-1)
+    comparable = np.ones_like(kl, dtype=bool)
+    invariance = {}
+    if data is not None:
+        # Row 1 has a different true answer *after* the first scoring position.
+        # Rows 255 and 254 must preserve all scored positions (copy / changed padding).
+        comparable[lanes.index(1), 1:] = False
+        for lane, name in (
+            (BATCH - 1, "copy"),
+            (1, "future_answer"),
+            (BATCH - 2, "padding"),
+        ):
+            i = lanes.index(lane)
+            d = np.sum(np.exp(g[0]) * (g[0] - g[i]), axis=-1)
+            invariance[name] = d[comparable[i]].tolist()
+
+    def masked(x):
+        return [
+            [v if good else None for v, good in zip(row, mask, strict=True)]
+            for row, mask in zip(x.tolist(), comparable, strict=True)
+        ]
+
     labels = z["targets"][z["positions"]]
     idx = np.arange(len(labels))
     info = dict(
@@ -381,18 +421,21 @@ def compare(config, gold, report, batch=BATCH, data=None):
         ),
         platform=jax.devices()[0].platform,
         gdn_kernel="tokamax" if config.use_tokamax_gdn else "jax",
-        batch_protocol="two-lanes-in-real-minibatch-v1"
-        if data is not None
-        else "single-cpu",
+        batch_protocol="real-minibatch-causal-v2" if data is not None else "single-cpu",
         reference_lanes=lanes,
         kl=kl[0].tolist(),
-        kl_per_lane=kl.tolist(),
+        kl_per_lane=masked(kl),
+        invariance_kl=invariance,
         top1=tops[0].tolist(),
-        top1_per_lane=tops.tolist(),
+        top1_per_lane=masked(tops),
         reference_token_nll=(-r[idx, labels]).tolist(),
-        target_token_nll=(-g[:, idx, labels]).tolist(),
+        target_token_nll=masked(-g[:, idx, labels]),
         math=math_signature(config),
-        passed=bool(np.isfinite(kl).all() and kl.max() < 0.025),
+        passed=bool(
+            np.isfinite(kl).all()
+            and kl[comparable].max() < 0.025
+            and all(np.isfinite(x).all() and max(x) < 1e-4 for x in invariance.values())
+        ),
     )
     if jax.process_index() == 0:
         report.write_text(json.dumps(info, indent=2) + "\n")

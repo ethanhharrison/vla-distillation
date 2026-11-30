@@ -29,7 +29,7 @@ class InputTests(unittest.TestCase):
             math=math,
             placement=layout,
             reference_sha256="a" * 64,
-            batch_protocol="two-lanes-in-real-minibatch-v1",
+            batch_protocol="real-minibatch-causal-v2",
         )
         verify_forward_gate(g, math, layout, "a" * 64)
         for k, v in (
@@ -81,12 +81,25 @@ class InputTests(unittest.TestCase):
             loader = SimpleNamespace(
                 lanes=local, host_batch=lambda _: rows, distribute=lambda x: x
             )
-            result = mix_reference(loader, ref)
+            result = mix_reference(loader, {0: ref, 255: ref})
             for n, lane in enumerate(local):
                 for k in keys:
                     np.testing.assert_array_equal(
                         result[k][n], ref[k] if lane in (0, 255) else np.full(3, lane)
                     )
+
+    def test_causality_controls_only_change_the_intended_tokens(self):
+        from pipeline.qwen_transition.train import reference_controls
+
+        ref = {
+            "inputs": np.array([4, 5, 6, 7, 8, 9, 0, 0]),
+            "inputs_segmentation": np.array([1, 1, 1, 1, 1, 1, 0, 0]),
+        }
+        a = reference_controls(ref, 2)
+        np.testing.assert_array_equal(a[0]["inputs"], [4, 5, 6, 7, 8, 9, 0, 0])
+        np.testing.assert_array_equal(a[1]["inputs"], [4, 5, 6, 9, 7, 8, 0, 0])
+        np.testing.assert_array_equal(a[254]["inputs"], [4, 5, 6, 7, 8, 9, 7, 7])
+        self.assertIs(a[0], a[255])
 
     def test_final_eval_cannot_replace_train_metrics(self):
         import json
