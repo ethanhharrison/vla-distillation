@@ -165,6 +165,8 @@ def validate_chunk(root, c):
 
 
 def submit_one(api, root, c):
+    if c.get("transport", "batch") != "batch":
+        raise ValueError("Cannot upload a direct-assigned request file to Batch")
     receipt = receipt_path(root, c)
     state = json.loads(receipt.read_text()) if receipt.exists() else {}
     if state.get("batch_id"):

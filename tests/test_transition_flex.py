@@ -1,0 +1,152 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from pipeline.transition_labels import batch
+from pipeline.transition_labels.budget import MAX_OUTPUT, MODEL, Ledger, charge, upper
+from pipeline.transition_labels.common import lines, save, save_lines
+from pipeline.transition_labels.corpus import packs_path
+from pipeline.transition_labels.flex import Controller, Pack, reset_seconds
+from pipeline.transition_labels.request import FIELDS
+
+
+def response(rid, tier="flex"):
+    label = {key: {k: "visible robot" for k in keys} for key, keys in FIELDS.items()}
+    body = dict(
+        id="resp_" + rid,
+        model=MODEL,
+        status="completed",
+        service_tier=tier,
+        usage={
+            "input_tokens": 9,
+            "output_tokens": 4,
+            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        },
+        output=[
+            dict(
+                type="message",
+                content=[dict(type="output_text", text=json.dumps(label))],
+            )
+        ],
+    )
+    return dict(
+        custom_id=rid,
+        attempts=1,
+        disposition="response",
+        response=dict(status_code=200, body=body),
+    )
+
+
+class DirectTest(unittest.TestCase):
+    def test_atomic_shared_admission_and_transport(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = Ledger(Path(d) / "budget.sqlite")
+            b = Ledger(Path(d) / "budget.sqlite")
+            for _ in range(3):
+                self.assertTrue(a.admit("batch", 240, 100))
+            for _ in range(200):
+                self.assertTrue(b.admit("flex", 1, 100))
+            self.assertFalse(a.admit("flex", 1, 159.9))
+            self.assertTrue(a.admit("batch", 240, 160, batch_limit=240))
+            self.assertFalse(a.admit("batch", 1, 160, batch_limit=240))
+            a.reserve(5, "sha", 3, 10, "flex")
+            with self.assertRaises(ValueError):
+                b.reserve(5, "sha", 3, 10, "batch")
+            with self.assertRaises(ValueError):
+                batch.submit_one(None, None, {"transport": "flex"})
+
+    def test_controller_tier_and_project_headroom(self):
+        ctrl = Controller()
+        ctrl.observe(
+            response("q"),
+            {
+                "x-ratelimit-limit-tokens": "400000",
+                "x-ratelimit-remaining-tokens": "1000",
+                "x-ratelimit-reset-tokens": "2s",
+            },
+            0.5,
+            100,
+        )
+        self.assertEqual(ctrl.rpm, 70)
+        self.assertEqual(ctrl.blocked_until, 102)
+        self.assertEqual(ctrl.width, 2)
+        ctrl.observe(response("q", "default"), {}, 0.5, 105)
+        self.assertTrue(ctrl.stop)
+        self.assertAlmostEqual(reset_seconds("1m5.5s"), 65.5)
+
+    def test_prepaid_pack_survives_crash_and_never_resubmits_ambiguous_row(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            ledger = Ledger(root / "budget.sqlite")
+            sp = root / "spool" / "000003"
+            sp.mkdir(parents=True)
+            (root / "packs").mkdir()
+            data = []
+            mapping = []
+            requests = []
+            for i in range(3):
+                k = str(i)
+                rid = "dt1-" + k
+                data.append(
+                    dict(id=k, seq=i, source="success", fold="train", provenance="{}")
+                )
+                mapping.append(dict(custom_id=rid, sample_id=k, input_bound=20))
+                requests.append(
+                    dict(
+                        custom_id=rid,
+                        method="POST",
+                        url="/v1/responses",
+                        body=dict(
+                            service_tier="flex",
+                            model=MODEL,
+                            max_output_tokens=MAX_OUTPUT,
+                            store=False,
+                        ),
+                    )
+                )
+            pq.write_table(pa.Table.from_pylist(data), packs_path(root / "packs", 3))
+            f = sp / "requests.jsonl"
+            m = sp / "requests.map"
+            save_lines(f, requests)
+            save_lines(m, mapping)
+            c = dict(
+                file=f.name,
+                sha256=hashlib.sha256(f.read_bytes()).hexdigest(),
+                map_sha256=hashlib.sha256(m.read_bytes()).hexdigest(),
+                transport="flex",
+                protocol="protocol",
+                reservation=6 * upper(20),
+                count=3,
+            )
+            save(sp / "manifest.json", c)
+            ledger.reserve(3, c["sha256"], 3, c["reservation"], "flex")
+            pack = Pack(root, 3, ledger)
+            row = pack.next_ready(0)
+            pack.claim(row)
+            pack.done(row[0], response(row[0]))
+            pack.claim(pack.next_ready(0))
+            pack.file.close()
+            pack.db.close()
+            restored = Pack(root, 3, ledger)
+            self.assertEqual(restored.next_ready(0)[0], "dt1-2")
+            restored.retire_unsent()
+            restored.finish(ledger)
+            labels = list(lines(root / "labels" / "000003" / "labels.jsonl"))
+            self.assertEqual(
+                [
+                    (x["id"], x["transport"], x["batch_id"], x["response_id"])
+                    for x in labels
+                ],
+                [("0", "flex", None, "resp_dt1-0")],
+            )
+            actual = charge(response("q")["response"]["body"]["usage"], 20)
+            self.assertEqual(ledger.committed(), actual + 2 * upper(20))
+
+
+if __name__ == "__main__":
+    unittest.main()

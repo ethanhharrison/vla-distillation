@@ -68,7 +68,10 @@ def unused(response_rows, mapping, job):
 def reconcile(root, n, db):
     at = root / "labels" / f"{n:06d}"
     receipt = json.loads((at / "receipt.json").read_text())
-    if receipt["count"] == receipt["valid"]:
+    if (
+        receipt["count"] == receipt["valid"]
+        or receipt["job"].get("transport") == "flex"
+    ):
         return
     spool = root / "spool" / at.name
     p = spool / "requests.map"

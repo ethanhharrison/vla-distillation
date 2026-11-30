@@ -61,6 +61,9 @@ class Ledger:
               released INTEGER NOT NULL, proof TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS terminal_clock(num INTEGER PRIMARY KEY, observed REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS progress(num INTEGER PRIMARY KEY, complete INTEGER NOT NULL, failed INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS flex_routes(num INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS admissions(at REAL NOT NULL, route TEXT NOT NULL, rows INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS wire_at ON admissions(at);
         """)
 
     @contextlib.contextmanager
@@ -109,7 +112,28 @@ class Ledger:
             (time.time() - window,),
         ).fetchone()[0]
 
-    def reserve(self, num, sha, total, cost):
+    def admit(self, route, rows, now=None, *, direct_limit=680, batch_limit=920):
+        """Rolling 60s wire budget shared by all transports in this project."""
+        if route not in ("batch", "flex") or not 1 <= rows <= 240:
+            raise ValueError("Invalid wire admission")
+        now = time.time() if now is None else now
+        with self.transaction():
+            self.db.execute("DELETE FROM admissions WHERE at<=?", (now - 60,))
+            both, direct = self.db.execute(
+                "SELECT coalesce(sum(rows),0),coalesce(sum(CASE WHEN route='flex' THEN rows ELSE 0 END),0) FROM admissions"
+            ).fetchone()
+            if (
+                both + rows > 920
+                or (route == "flex" and direct + rows > min(680, direct_limit))
+                or (route == "batch" and both - direct + rows > min(920, batch_limit))
+            ):
+                return False
+            self.db.execute("INSERT INTO admissions VALUES(?,?,?)", (now, route, rows))
+            return True
+
+    def reserve(self, num, sha, total, cost, route="batch"):
+        if route not in ("batch", "flex"):
+            raise ValueError("Unknown transport")
         if cost <= 0 or total <= 0:
             raise ValueError("Empty reservation")
         with self.transaction():
@@ -117,7 +141,10 @@ class Ledger:
                 "SELECT sha,total,reserved FROM jobs WHERE num=?", (num,)
             ).fetchone()
             if existing:
-                if existing != (sha, total, cost):
+                is_flex = self.db.execute(
+                    "SELECT 1 FROM flex_routes WHERE num=?", (num,)
+                ).fetchone()
+                if existing != (sha, total, cost) or bool(is_flex) != (route == "flex"):
                     raise ValueError("Cannot change an existing reservation")
                 return
             if self.committed() + cost > CAP - MARGIN:
@@ -125,6 +152,8 @@ class Ledger:
             self.db.execute(
                 "INSERT INTO jobs VALUES(?,?,?,?,NULL,NULL)", (num, sha, total, cost)
             )
+            if route == "flex":
+                self.db.execute("INSERT INTO flex_routes VALUES(?)", (num,))
 
     def settle(self, num, sha, actual, valid):
         with self.transaction():

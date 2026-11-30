@@ -70,7 +70,7 @@ def ceiling(api, ledger, protocol, sizes, body):
     return limit
 
 
-def prepare(root, n, api, ledger, prompt, protocol, remaining=None):
+def prepare(root, n, api, ledger, prompt, protocol, remaining=None, route="batch"):
     import pyarrow.parquet as pq
 
     spool = root / "spool" / f"{n:06d}"
@@ -91,13 +91,16 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None):
                 meta, query, sizes = encode(row)
                 body = prompt.body_with_turn(meta["identity"], query, MODEL)
                 body["max_output_tokens"] = MAX_OUTPUT
+                if route == "flex":
+                    body["service_tier"] = "flex"
                 static = cache_mode == "static" or (
                     cache_mode == "trial" and len(mapping) % 10 == 0
                 )
                 if static:
                     body = prefix_cache.static_hint(body)
                 bound = ceiling(api, ledger, protocol, sizes, body)
-                if remaining is not None and cost + upper(bound) > remaining:
+                row_max = upper(bound) * (2 if route == "flex" else 1)
+                if remaining is not None and cost + row_max > remaining:
                     break
                 if row["id"] in sidset:
                     raise ValueError("Duplicate sample in pack")
@@ -115,7 +118,7 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None):
                         cache_group="static" if static else "control",
                     )
                 )
-                cost += upper(bound)
+                cost += row_max
             if tmp.tell() > 190_000_000:
                 raise ValueError("Pack exceeds upload size limit")
             if not mapping:
@@ -142,17 +145,17 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None):
         "reservation": cost,
         "bytes": p.stat().st_size,
         "protocol": protocol,
+        "transport": route,
     }
     save(spool / "manifest.json", chunk)
     return spool, chunk
 
 
 def collect(root, n, api, ledger):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
     spool = root / "spool" / f"{n:06d}"
     c = json.loads((spool / "manifest.json").read_text())
+    if c.get("transport", "batch") != "batch":
+        raise ValueError("Refusing to send a direct-routed pack to Batch")
     local = root / "labels" / f"{n:06d}" / "receipt.json"
     if local.exists():
         prior = json.loads(local.read_text())
@@ -217,9 +220,6 @@ def collect(root, n, api, ledger):
             return "capacity_rejected"
         raise RuntimeError(f"Provider rejected batch {job.id}; see {spool}/failed.json")
     p = batch.validate_chunk(spool, c)
-    mapping = {r["custom_id"]: r for r in lines(p.with_suffix(".map"))}
-    if len(mapping) != c["count"]:
-        raise ValueError("Corrupt request map")
     out = root / "labels" / f"{n:06d}"
     out.mkdir(parents=True, exist_ok=True)
     dest = out / "responses.jsonl.gz"
@@ -234,6 +234,22 @@ def collect(root, n, api, ledger):
                         if line:
                             raw.write(line + "\n")
         os.replace(tmp, dest)
+    return finish_rows(root, n, ledger, c, job.model_dump(mode="json"), dest, p)
+
+
+def finish_rows(root, n, ledger, c, job, dest, p):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    is_flex = c.get("transport", "batch") == "flex"
+    out = dest.parent
+    mapping = {r["custom_id"]: r for r in lines(p.with_suffix(".map"))}
+    if (
+        len(mapping) != c["count"]
+        or hashlib.sha256(p.with_suffix(".map").read_bytes()).hexdigest()
+        != c["map_sha256"]
+    ):
+        raise ValueError("Corrupt request map")
     results = {}
     money = 0
     errors = []
@@ -248,20 +264,43 @@ def collect(root, n, api, ledger):
             body = (r.get("response") or {}).get("body") or {}
             if isinstance(body, str):
                 body = {}
-            money += charge(body.get("usage"), mapping[rid]["input_bound"])
+            bound = mapping[rid]["input_bound"]
+            if not is_flex:
+                money += charge(body.get("usage"), bound)
+            elif r.get("disposition") == "never_dispatched":
+                if body or r.get("attempts") != 0:
+                    raise ValueError("Conflicting no-dispatch evidence")
+            elif r.get("disposition") == "resource_unavailable" and (
+                (r.get("response") or {}).get("status_code") == 429
+                and (body.get("error") or {}).get("code") == "resource_unavailable"
+                and not body.get("usage")
+            ):
+                pass  # Documented, uncharged Flex capacity rejection.
+            elif (
+                body.get("service_tier") == "flex"
+                and body.get("model") == MODEL
+                and body.get("usage")
+            ):
+                money += charge(body["usage"], bound)
+            else:
+                # Missing/ambiguous accounting does not fund another teacher request.
+                money += 2 * upper(bound)
             try:
-                if (r.get("response") or {}).get("status_code") != 200 or body[
-                    "model"
-                ] != MODEL:
+                if (
+                    (r.get("response") or {}).get("status_code") != 200
+                    or body["model"] != MODEL
+                    or (is_flex and body.get("service_tier") != "flex")
+                ):
                     raise ValueError("Unexpected response or model")
                 results[mapping[rid]["sample_id"]] = unpack(body)
             except (KeyError, ValueError, TypeError) as exc:
                 errors.append(dict(id=mapping[rid]["sample_id"], reason=str(exc)))
     for rid in mapping.keys() - seen:
-        money += upper(mapping[rid]["input_bound"])
+        money += (2 if is_flex else 1) * upper(mapping[rid]["input_bound"])
         errors.append(
             dict(
-                id=mapping[rid]["sample_id"], reason="no usage reported: " + job.status
+                id=mapping[rid]["sample_id"],
+                reason="no usage reported: " + job["status"],
             )
         )
     rows = pq.read_table(packs_path(root / "packs", n)).to_pylist()
@@ -278,7 +317,9 @@ def collect(root, n, api, ledger):
             source=r["source"],
             provenance=json.loads(r["provenance"]),
             **result,
-            batch_id=job.id,
+            batch_id=None if is_flex else job["id"],
+            transport="flex" if is_flex else "batch",
+            job_id=job["id"],
             protocol=c["protocol"],
             cache_group=mapping["dt1-" + r["id"]].get("cache_group", "control"),
         )
@@ -310,7 +351,7 @@ def collect(root, n, api, ledger):
     save(
         out / "receipt.json",
         dict(
-            job=job.model_dump(mode="json"),
+            job=job,
             count=len(mapping),
             valid=len(annotations),
             accounted_nano=money,
@@ -319,7 +360,8 @@ def collect(root, n, api, ledger):
         ),
     )
     ledger.settle(n, c["sha256"], money, len(annotations))
-    reconcile(root, n, ledger)
+    if not is_flex:
+        reconcile(root, n, ledger)
     # Input can be regenerated exactly from the durable pack; keep receipts and maps.
     p.unlink(missing_ok=True)
     return "settled"
@@ -334,7 +376,7 @@ def pace(root, ledger, active, window):
         save(begin, {"first": n})
     since = json.loads(begin.read_text())["first"]
     recent = ledger.db.execute(
-        "SELECT complete,failed FROM progress WHERE num>=? AND complete+failed>0 ORDER BY num DESC LIMIT 12",
+        "SELECT complete,failed FROM progress WHERE num>=? AND num NOT IN (SELECT num FROM flex_routes) AND complete+failed>0 ORDER BY num DESC LIMIT 12",
         (since,),
     ).fetchall()
     good, bad = sum(x[0] for x in recent), sum(x[1] for x in recent)
@@ -353,7 +395,7 @@ def pace(root, ledger, active, window):
             target = max(target, 24)
     if active > 80 and target == 80 and age >= 2 * 3600:
         # Keep a deeper queue only after sustained clean service. New provider
-        # files are still spaced by >=30s. A slow provider must not induce a burst.
+        # files still require atomic rolling-window wire admission.
         large = root / "deep-queue-start.json"
         if good >= 900 and sum(c > 0 for c, _ in recent) >= 10:
             target = 160
@@ -369,7 +411,7 @@ def pace(root, ledger, active, window):
     # Leave clearance below 1,000 requests/minute. Batch execution times vary,
     # so go back to the conservative slot limit if the recent acceptance rate drops.
     marker = root / "last-admission.json"
-    interval = 24 if strict else (30 if target > 40 else 20)
+    interval = 24 if strict else (8 if target >= 160 else 20)
     free = int(not marker.exists() or time.time() - marker.stat().st_mtime >= interval)
     return max(0, available), free
 
@@ -379,7 +421,7 @@ def release_archived_inputs(root, ledger, api, seen):
     # the uploaded inputs of every subsequent, already-backed-up batch.
     count = 0
     for n, valid, sha in ledger.db.execute(
-        "SELECT num,valid,sha FROM jobs WHERE settled IS NOT NULL ORDER BY num"
+        "SELECT num,valid,sha FROM jobs WHERE settled IS NOT NULL AND num NOT IN (SELECT num FROM flex_routes) ORDER BY num"
     ):
         if n in seen:
             continue
@@ -461,16 +503,21 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
         ledger = Ledger(root / "budget.sqlite")
         cleaned = set()
         polled = {}
+        open_batch = "SELECT num FROM jobs WHERE settled IS NULL AND num NOT IN (SELECT num FROM flex_routes)"
         while True:
             # First keep locally and regionally verified labels; only then release
             # the campaign's own provider-side input uploads to avoid file quota.
             release_archived_inputs(root, ledger, api, cleaned)
-            pending = [
-                x[0]
-                for x in ledger.db.execute(
-                    "SELECT num FROM jobs WHERE settled IS NULL ORDER BY num"
-                )
-            ]
+            beacon = root / "flex" / "heartbeat.json"
+            direct_health = (
+                json.loads(beacon.read_text())
+                if beacon.exists()
+                and time.time() - beacon.stat().st_mtime < 60
+                and not (root / "flex" / "halt.json").exists()
+                else {}
+            )
+            batch_rpm = max(240, 920 - direct_health.get("direct_rpm", 0))
+            pending = [x[0] for x in ledger.db.execute(open_batch + " ORDER BY num")]
 
             def poll_job(n):
                 # Each thread owns its own SQLite connection; settlements use BEGIN IMMEDIATE.
@@ -511,18 +558,25 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 ):
                     continue
                 before.append((sp, c))
+            if rate_window:
+                before = [
+                    item
+                    for item in before
+                    if ledger.admit("batch", item[1]["count"], batch_limit=batch_rpm)
+                ]
             if rate_window and before:
                 save(root / "last-admission.json", {"at": time.time()})
             with ThreadPoolExecutor(parallel) as pool:
                 list(pool.map(lambda item: batch.submit_one(api, *item), before))
-            pending = [
-                x[0]
-                for x in ledger.db.execute("SELECT num FROM jobs WHERE settled IS NULL")
-            ]
+            pending = [x[0] for x in ledger.db.execute(open_batch)]
             next_n = ledger.db.execute(
                 "SELECT coalesce(max(num),-1)+1 FROM jobs"
             ).fetchone()[0]
             jobs = []
+            n_direct = ledger.db.execute(
+                "SELECT count(*) FROM jobs JOIN flex_routes USING(num) WHERE settled IS NULL"
+            ).fetchone()[0]
+            newly_reserved = 0
             stopped = (root / "PAUSE_NEW").exists()
             # A shared volume can fill independently of the campaign. Continue
             # reconciling/archiving open jobs but do not create new large spools.
@@ -537,7 +591,13 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                     next_n + active + 12 - len(pending),
                 )
             )
-            for n in range(next_n, stop_n):
+            routes = ["batch"] * max(0, stop_n - next_n)
+            if rate_window and not stopped and disk_ok and direct_health:
+                depth = min(12, direct_health["target_packs"])
+                if CAP - MARGIN - ledger.committed() > 2 * 240 * upper(5000):
+                    routes.extend(["flex"] * min(2, max(0, depth - n_direct)))
+            for idx, route in enumerate(routes[: max(0, job_limit - next_n)]):
+                n = next_n + idx
                 remaining = CAP - MARGIN - ledger.committed()
                 try:
                     # Finish pending jobs before opening a partial file near the cap.
@@ -548,9 +608,19 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                         ledger,
                         prompt,
                         protocol,
-                        remaining if not pending and not jobs else None,
+                        remaining
+                        if not pending
+                        and not n_direct
+                        and not newly_reserved
+                        and route == "batch"
+                        else None,
+                        route,
                     )
-                    ledger.reserve(n, c["sha256"], c["count"], c["reservation"])
+                    actual_route = c.get("transport", "batch")
+                    ledger.reserve(
+                        n, c["sha256"], c["count"], c["reservation"], actual_route
+                    )
+                    newly_reserved += 1
                 except NoRoom:
                     stopped = True
                     # A prepared file without any reservation was never uploaded.
@@ -568,7 +638,14 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                         ):
                             (orphan / fname).unlink(missing_ok=True)
                     break
-                jobs.append((spool, c))
+                if actual_route == "batch":
+                    jobs.append((spool, c))
+            if rate_window:
+                jobs = [
+                    item
+                    for item in jobs
+                    if ledger.admit("batch", item[1]["count"], batch_limit=batch_rpm)
+                ]
             if rate_window and jobs:
                 save(root / "last-admission.json", {"at": time.time()})
             with ThreadPoolExecutor(parallel) as pool:
@@ -583,7 +660,12 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 ledger.committed(),
                 flush=True,
             )
-            if not pending and not jobs and (stopped or next_n >= job_limit):
+            if (
+                not pending
+                and not n_direct
+                and not newly_reserved
+                and (stopped or next_n >= job_limit)
+            ):
                 return
             time.sleep(poll)
 
