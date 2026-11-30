@@ -26,11 +26,20 @@ def main():
     p.add_argument("--hf", type=Path, required=True)
     p.add_argument("--pilot", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument(
+        "--query-index",
+        type=int,
+        default=0,
+        help="Index into the frozen, held-out pilot examples",
+    )
     p.add_argument("--logits", action="store_true")
     a = p.parse_args()
     proc = AutoProcessor.from_pretrained(a.hf, local_files_only=True)
     tokens = Tokens(proc.tokenizer)
-    query = next(lines(a.pilot / "query" / "samples.jsonl"))
+    queries = list(lines(a.pilot / "query" / "samples.jsonl"))
+    if not 0 <= a.query_index < len(queries):
+        raise ValueError("No such frozen pilot example")
+    query = queries[a.query_index]
     result = next(
         r
         for f in (a.pilot / "results").glob("tr*.json")

@@ -13,6 +13,23 @@ from pipeline.qwen_transition.example import (
 
 
 class InputTests(unittest.TestCase):
+    def test_forward_and_backward_attention_tiles_divide_actual_context(self):
+        from pipeline.qwen_transition.train import splash_tiles
+
+        for length, block in (
+            (1024, 512),
+            (1152, 128),
+            (1280, 256),
+            (1408, 128),
+            (1536, 512),
+        ):
+            tiles = splash_tiles(length)
+            self.assertEqual(len(tiles), 8)
+            self.assertEqual(set(tiles.values()), {block})
+            self.assertEqual(length % block, 0)
+        with self.assertRaises(ValueError):
+            splash_tiles(1001)
+
     def test_epoch_and_half_coverage(self):
         for n in (1, 239, 256, 511, 512, 513, 19_721, 137_397):
             order = Order(n)

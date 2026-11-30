@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -26,6 +27,26 @@ def math_signature(config):
         float32_router=bool(config.float32_gate_logits),
         gdn="tokamax" if config.use_tokamax_gdn else "jax",
     )
+
+
+def splash_tiles(length):
+    if length < 128 or length % 128:
+        raise ValueError("Max sequence length must be a positive multiple of 128")
+    block = math.gcd(length, 512)
+    return {
+        "sa_block_" + suffix: block
+        for suffix in (
+            "q",
+            "kv",
+            "kv_compute",
+            "q_dkv",
+            "kv_dkv",
+            "kv_dkv_compute",
+            "q_dq",
+            "kv_dq",
+        )
+    }
+
 
 UPSTREAM = {
     "layers/encoders.py": "721e9a6bea26b66c29cfea87b27ae4f5f8def6565cba2bcb96db96f2f2b72d89",
@@ -327,7 +348,11 @@ def main():
             raise ValueError("Both verification records are required")
         g = json.loads(a.gate.read_text())
         profile = NUMERICS[a.numerics]
-        signature = dict(attention=profile["attention"], float32_router=profile["float32_gate_logits"], gdn=a.gdn_kernel)
+        signature = dict(
+            attention=profile["attention"],
+            float32_router=profile["float32_gate_logits"],
+            gdn=a.gdn_kernel,
+        )
         if (
             not g["passed"]
             or g["hf_revision"] != REVISION
@@ -339,28 +364,33 @@ def main():
             raise ValueError("Wrong or failed logit gate")
         if a.mode == "train":
             check = json.loads(a.training_check.read_text())
-            if not check["passed"] or check.get("math") != signature or [
-                check[k]
-                for k in (
-                    "hf_revision",
-                    "devices",
-                    "slices",
-                    "expert",
-                    "tiles",
-                    "seq_len",
-                    "remat",
-                    "gdn_kernel",
-                )
-            ] != [
-                REVISION,
-                a.devices,
-                a.slices,
-                a.expert,
-                a.tiles,
-                m["seq_len"],
-                a.remat,
-                a.gdn_kernel,
-            ]:
+            if (
+                not check["passed"]
+                or check.get("math") != signature
+                or [
+                    check[k]
+                    for k in (
+                        "hf_revision",
+                        "devices",
+                        "slices",
+                        "expert",
+                        "tiles",
+                        "seq_len",
+                        "remat",
+                        "gdn_kernel",
+                    )
+                ]
+                != [
+                    REVISION,
+                    a.devices,
+                    a.slices,
+                    a.expert,
+                    a.tiles,
+                    m["seq_len"],
+                    a.remat,
+                    a.gdn_kernel,
+                ]
+            ):
                 raise ValueError("No prior successful training check on this placement")
     if a.mode == "qualify" and m["windows"] < 2048:
         raise ValueError("Need >=2,048 real samples for throughput qualification")
@@ -412,6 +442,7 @@ def training_options(a, m, steps):
         scan_layers=True,
         enable_dropout=False,
         **NUMERICS[a.numerics],
+        **splash_tiles(m["seq_len"]),
         attention_type="global",
         packing=False,
         dataset_type="synthetic",
