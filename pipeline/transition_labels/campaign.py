@@ -85,7 +85,7 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None, route="batch
     sidset = set()
     cache_mode = prefix_cache.mode(root, n, route)
     spool.mkdir(parents=True, exist_ok=True)
-    external = spool_io.target(root, n) if route == "batch" else None
+    external = spool_io.target(root, n)
     with tempfile.NamedTemporaryFile(
         dir=external.parent if external is not None else spool, delete=False
     ) as tmp:

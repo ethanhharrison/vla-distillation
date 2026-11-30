@@ -1,4 +1,4 @@
-"""Place only reproducible request bytes on private local scratch; receipts stay on RAID."""
+"""Place reproducible image packs and request bytes on private scratch, never receipts."""
 
 import json
 import os
@@ -6,7 +6,7 @@ import stat
 from pathlib import Path
 
 
-def target(root, n):
+def target(root, n, *, image_pack=False):
     config = root / "spool-scratch.json"
     if not config.exists():
         return None
@@ -19,7 +19,9 @@ def target(root, n):
     info = base.stat()
     if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise ValueError("Direct spool scratch is not owner-only")
-    return base / f"requests-{n:06d}.jsonl"
+    return base / (
+        f"images-{n:06d}.parquet" if image_pack else f"requests-{n:06d}.jsonl"
+    )
 
 
 def install(tmp, p, external):
@@ -34,13 +36,18 @@ def install(tmp, p, external):
         raise ValueError("Conflicting request file on external scratch")
     os.replace(tmp, external)
     if not p.is_symlink():
-        p.symlink_to(external)
+        try:
+            p.symlink_to(external)
+        except FileExistsError:
+            # Read-only prefetch and on-demand materialization may build the same immutable pack.
+            if not p.is_symlink() or p.readlink() != external:
+                raise
 
 
-def release(root, n, p):
+def release(root, n, p, *, image_pack=False):
     if p.is_symlink():
         actual = p.readlink()
-        expected = target(root, n)
+        expected = target(root, n, image_pack=image_pack)
         if expected is None or actual != expected or actual.is_symlink():
             raise ValueError("Refusing to unlink a non-campaign scratch target")
         actual.unlink(missing_ok=True)

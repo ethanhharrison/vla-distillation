@@ -16,6 +16,7 @@ from pipeline.dense_description.imaging import DEFAULT_ROTATE_180_CAMERAS, proce
 from .common import digest, lines, save
 from .data import SOURCES, SLOTS
 from .jpeg_index import raw_pair
+from . import spool_io
 
 SEED = 20261130
 PACK = 240  # 80 windows per source in every complete API file.
@@ -159,7 +160,11 @@ def build_pack(args):
     path = packs_path(root, num)
     if path.exists():
         return path
-    if shutil.disk_usage(root).free < min_headroom(root):
+    external = spool_io.target(root.parent, num, image_pack=True)
+    if shutil.disk_usage(root).free < min_headroom(root) or (
+        external is not None
+        and shutil.disk_usage(external.parent).free < 120 * (1 << 30)
+    ):
         raise RuntimeError("Staging volume below reserved free space")
     db = sqlite3.connect(f"file:{dbpath}?mode=ro&immutable=1", uri=True)
     items = db.execute(
@@ -219,7 +224,7 @@ def build_pack(args):
                 **dict(zip(SLOTS, jpeg, strict=True)),
             )
         )
-    temporary = path.with_suffix(f".partial-{os.getpid()}")
+    temporary = (external or path).with_suffix(f".partial-{os.getpid()}")
     try:
         pq.write_table(
             pa.Table.from_pylist(out),
@@ -229,7 +234,7 @@ def build_pack(args):
             use_dictionary=["source", "fold"],
             write_statistics=["seq", "source", "fold"],
         )
-        os.replace(temporary, path)
+        spool_io.install(temporary, path, external)
     finally:
         temporary.unlink(missing_ok=True)
     return path

@@ -52,6 +52,14 @@ class SpendingTest(unittest.TestCase):
             spool_io.release(root, 10, p)
             self.assertFalse(target.exists())
             self.assertFalse(p.is_symlink())
+            a = spool_io.target(root, 10, image_pack=True)
+            self.assertNotEqual(target, a)
+            tmp.write_bytes(b"images")
+            spool_io.install(tmp, p, a)
+            with self.assertRaises(ValueError):
+                spool_io.release(root, 10, p)
+            spool_io.release(root, 10, p, image_pack=True)
+            self.assertFalse(a.exists())
 
     def test_explicit_cache_changes_only_the_fixed_support_image_metadata(self):
         import copy

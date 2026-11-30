@@ -16,6 +16,7 @@ from google.oauth2.credentials import Credentials
 
 from .common import save
 from .records import validate_location
+from . import spool_io
 
 BUCKET = "pranav-us-east5"
 REGION = "us-east5"
@@ -100,8 +101,11 @@ def publish(root, bucket, folder):
     # remain on RAID. The training bytes are now checksum-verified in GCS.
     for name in ("labeled.parquet", "train.parquet", "val.parquet"):
         (folder / name).unlink(missing_ok=True)
-    (root / "packs" / f"transitions-{int(folder.name):06d}.parquet").unlink(
-        missing_ok=True
+    spool_io.release(
+        root,
+        int(folder.name),
+        root / "packs" / f"transitions-{int(folder.name):06d}.parquet",
+        image_pack=True,
     )
 
 
