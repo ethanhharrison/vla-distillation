@@ -166,7 +166,30 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None, route="batch
     return spool, chunk
 
 
-def collect(root, n, api, ledger):
+class StatusPages:
+    """Poll many already-funded provider IDs in a handful of read-only requests."""
+
+    def __init__(self):
+        self.at = float("-inf")
+        self.rows = {}
+
+    def refresh(self, api, known_ids, now):
+        if len(known_ids) < 40:
+            return {}
+        if now - self.at < 60:
+            return self.rows
+        rows = {}
+        limit = min(4000, max(300, 3 * len(known_ids)))
+        for k, job in enumerate(api.batches.list(limit=100), 1):
+            if job.id in known_ids:
+                rows[job.id] = job
+            if len(rows) == len(known_ids) or k >= limit:
+                break
+        self.rows, self.at = rows, now
+        return rows
+
+
+def collect(root, n, api, ledger, statuses=None):
     spool = root / "spool" / f"{n:06d}"
     c = json.loads((spool / "manifest.json").read_text())
     if c.get("transport", "batch") != "batch":
@@ -184,7 +207,17 @@ def collect(root, n, api, ledger):
     if not receipt.exists() or not json.loads(receipt.read_text()).get("batch_id"):
         return "ready"
     state = json.loads(receipt.read_text())
-    job = api.batches.retrieve(state["batch_id"])
+    job = (statuses or {}).get(state["batch_id"])
+    if job is None or job.status in batch.TERMINAL:
+        # The detailed terminal result, including aggregate usage, is the only
+        # basis for financial reconciliation. List data alone is never enough.
+        job = api.batches.retrieve(state["batch_id"])
+    if (
+        job.id != state["batch_id"]
+        or job.input_file_id != state["file_id"]
+        or (job.metadata or {}).get("transition_sha") != c["sha256"]
+    ):
+        raise ValueError("Provider status disagrees with our immutable input receipt")
     counts = job.request_counts
     if counts and counts.total == c["count"]:
         ledger.db.execute(
@@ -538,6 +571,8 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
         ledger = Ledger(root / "budget.sqlite")
         cleaned = set()
         polled = {}
+        pages = StatusPages()
+        local_ids = {}
         open_batch = "SELECT num FROM jobs WHERE settled IS NULL AND num NOT IN (SELECT num FROM flex_routes)"
         while True:
             # First keep locally and regionally verified labels; only then release
@@ -559,16 +594,30 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 direct_recent, direct_health.get("direct_rpm", 0)
             )
             pending = [x[0] for x in ledger.db.execute(open_batch + " ORDER BY num")]
+            for n in pending:
+                if n not in local_ids:
+                    sp = root / "spool" / f"{n:06d}"
+                    m = json.loads((sp / "manifest.json").read_text())
+                    rp = batch.receipt_path(sp, m)
+                    if rp.exists():
+                        old_id = json.loads(rp.read_text()).get("batch_id")
+                        if old_id:
+                            local_ids[n] = old_id
+            ids = {local_ids[n] for n in pending if n in local_ids}
+            statuses = pages.refresh(api, ids, time.monotonic())
 
             def poll_job(n):
                 # Each thread owns its own SQLite connection; settlements use BEGIN IMMEDIATE.
                 local_ledger = Ledger(root / "budget.sqlite")
                 try:
-                    return collect(root, n, api, local_ledger)
+                    return collect(root, n, api, local_ledger, statuses)
                 finally:
                     local_ledger.db.close()
 
             states = poll_snapshot(pending, poll_job, parallel, polled)
+            for n, status in zip(pending, states, strict=True):
+                if status in ("settled", "ready", "capacity_rejected"):
+                    local_ids.pop(n, None)
             running = sum(
                 x not in ("ready", "capacity_rejected", "settled") for x in states
             )

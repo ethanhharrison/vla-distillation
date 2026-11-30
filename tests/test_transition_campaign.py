@@ -16,6 +16,31 @@ from pipeline.transition_labels.metering import unused
 
 
 class SpendingTest(unittest.TestCase):
+    def test_paginated_poll_is_read_only_and_only_matches_our_batch_ids(self):
+        from types import SimpleNamespace as NS
+        from pipeline.transition_labels.campaign import StatusPages
+
+        requests = []
+
+        class Batches:
+            def list(self, *, limit):
+                requests.append(limit)
+                return iter(
+                    [
+                        NS(id=k, status="in_progress")
+                        for k in ["other", *map(str, range(60))]
+                    ]
+                )
+
+        api = NS(batches=Batches())
+        owned = set(map(str, range(50)))
+        p = StatusPages()
+        self.assertEqual(set(p.refresh(api, owned, 100)), owned)
+        self.assertEqual(set(p.refresh(api, owned, 151)), owned)
+        self.assertEqual(p.refresh(api, {"one"}, 155), {})
+        self.assertEqual(set(p.refresh(api, owned, 160)), owned)
+        self.assertEqual(requests, [100, 100])
+
     def test_only_runnable_and_not_yet_installed_work_counts(self):
         import sqlite3
         from pipeline.transition_labels.funding import available_rows
