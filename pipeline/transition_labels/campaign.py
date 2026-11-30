@@ -327,7 +327,9 @@ def pace(root, ledger, active, window):
     # confirm the model is serving. Never grow on an empty/stuck queue.
     age = time.time() - begin.stat().st_mtime
     if bad == 0 and sum(c > 0 for c, _ in recent) >= 3:
-        if age >= 20 * 60 and good >= 240:
+        if age >= 60 * 60 and good >= 400 and sum(c > 0 for c, _ in recent) >= 6:
+            target = 80
+        elif age >= 20 * 60 and good >= 240:
             target = 40
         elif age >= 10 * 60 and good >= 60:
             target = max(target, 24)
@@ -339,9 +341,51 @@ def pace(root, ledger, active, window):
     # Leave clearance below 1,000 requests/minute. Batch execution times vary,
     # so go back to the conservative slot limit if the recent acceptance rate drops.
     marker = root / "last-admission.json"
-    interval = 24 if strict else 20
+    interval = 24 if strict else (30 if target > 40 else 20)
     free = int(not marker.exists() or time.time() - marker.stat().st_mtime >= interval)
     return max(0, available), free
+
+
+def release_archived_inputs(root, ledger, api, seen):
+    # Batch finishes out of submission order. One straggler must not retain
+    # the uploaded inputs of every subsequent, already-backed-up batch.
+    count = 0
+    for n, valid, sha in ledger.db.execute(
+        "SELECT num,valid,sha FROM jobs WHERE settled IS NOT NULL ORDER BY num"
+    ):
+        if n in seen:
+            continue
+        folder = root / "labels" / f"{n:06d}"
+        archive = folder / "archive.json"
+        if not archive.is_file():
+            continue
+        sp = root / "spool" / f"{n:06d}"
+        marker = sp / "upload-released.json"
+        if not marker.is_file():
+            pack = json.loads(archive.read_text())
+            c = json.loads((sp / "manifest.json").read_text())
+            receipt = json.loads(batch.receipt_path(sp, c).read_text())
+            finished = json.loads((folder / "receipt.json").read_text())
+            if (
+                pack["num"] != n
+                or pack["valid"] != valid
+                or finished["input_sha"] != sha
+                or c["sha256"] != sha
+                or finished["job"]["input_file_id"] != receipt["file_id"]
+                or finished["job"]["id"] != receipt["batch_id"]
+            ):
+                raise ValueError("Refusing to release unmatched provider upload")
+            try:
+                api.files.delete(receipt["file_id"])
+            except NotFoundError:
+                pass
+            save(
+                marker, {"file_id": receipt["file_id"], "batch_id": receipt["batch_id"]}
+            )
+            count += 1
+        seen.add(n)
+        if count == 8:
+            break
 
 
 def drive(root, active, parallel, poll, job_limit, rate_window=0):
@@ -372,40 +416,11 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
             ]
         )
         ledger = Ledger(root / "budget.sqlite")
-        clean_cursor = 0
+        cleaned = set()
         while True:
             # First keep locally and regionally verified labels; only then release
             # the campaign's own provider-side input uploads to avoid file quota.
-            for _ in range(64):
-                archived = root / "labels" / f"{clean_cursor:06d}" / "archive.json"
-                if not archived.is_file():
-                    break
-                sp = root / "spool" / f"{clean_cursor:06d}"
-                if not (sp / "upload-released.json").is_file():
-                    c = json.loads((sp / "manifest.json").read_text())
-                    receipt = json.loads(batch.receipt_path(sp, c).read_text())
-                    completed = json.loads(
-                        (archived.parent / "receipt.json").read_text()
-                    )
-                    if (
-                        completed["job"]["input_file_id"] != receipt["file_id"]
-                        or completed["job"]["id"] != receipt["batch_id"]
-                    ):
-                        raise ValueError(
-                            "Refusing to release unmatched provider upload"
-                        )
-                    try:
-                        api.files.delete(receipt["file_id"])
-                    except NotFoundError:
-                        pass
-                    save(
-                        sp / "upload-released.json",
-                        {
-                            "file_id": receipt["file_id"],
-                            "batch_id": receipt["batch_id"],
-                        },
-                    )
-                clean_cursor += 1
+            release_archived_inputs(root, ledger, api, cleaned)
             pending = [
                 x[0]
                 for x in ledger.db.execute(

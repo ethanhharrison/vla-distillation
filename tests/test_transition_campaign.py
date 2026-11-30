@@ -16,6 +16,46 @@ from pipeline.transition_labels.metering import unused
 
 
 class SpendingTest(unittest.TestCase):
+    def test_archived_input_release_is_out_of_order_and_identity_checked(self):
+        from types import SimpleNamespace
+        from pipeline.transition_labels.campaign import release_archived_inputs
+        from pipeline.transition_labels.common import save
+
+        with tempfile.TemporaryDirectory() as tmp:
+            r = Path(tmp)
+            ledger = Ledger(r / "db")
+            removed = []
+            api = SimpleNamespace(files=SimpleNamespace(delete=removed.append))
+            for n in range(3):
+                sha = str(n) * 64
+                ledger.reserve(n, sha, 2, 100)
+                if not n:
+                    continue
+                ledger.settle(n, sha, 10, 1)
+                folder = r / "labels" / f"{n:06d}"
+                spool = r / "spool" / f"{n:06d}"
+                save(folder / "archive.json", dict(num=n, valid=1))
+                save(spool / "manifest.json", dict(sha256=sha))
+                save(
+                    spool / "jobs" / (sha + ".json"),
+                    dict(batch_id=str(n), file_id="file" + str(n)),
+                )
+                save(
+                    folder / "receipt.json",
+                    dict(
+                        input_sha=sha,
+                        job=dict(
+                            id=str(n), input_file_id="file1" if n == 1 else "unrelated"
+                        ),
+                    ),
+                )
+            seen = set()
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    release_archived_inputs(r, ledger, api, seen)
+            self.assertEqual(seen, {1})
+            self.assertEqual(removed, ["file1"])
+
     def test_slow_accepted_batches_expand_backlog_but_not_admission_rate(self):
         import os
         import time
@@ -33,6 +73,11 @@ class SpendingTest(unittest.TestCase):
             )
             (root / "last-admission.json").touch()
             self.assertEqual(pace(root, ledger, 40, 65), (40, 0))
+            ledger.db.executemany(
+                "INSERT INTO progress VALUES (?,80,0)", [(3,), (4,), (5,)]
+            )
+            os.utime(root / "paced-start.json", (then - 3600, then - 3600))
+            self.assertEqual(pace(root, ledger, 80, 65), (80, 0))
             ledger.db.execute("UPDATE progress SET failed=40 WHERE num=1")
             self.assertEqual(pace(root, ledger, 40, 65), (3, 0))
 
