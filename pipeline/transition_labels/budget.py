@@ -21,19 +21,19 @@ class NoRoom(Exception):
     pass
 
 
-def upper(tokens):
-    if not 1 <= tokens <= 272_000:
+def upper(tokens, output_cap=MAX_OUTPUT):
+    if not 1 <= tokens <= 272_000 or output_cap not in (MAX_OUTPUT, 2 * MAX_OUTPUT):
         raise ValueError("Only short-context Batch pricing is authorized")
-    return tokens * RATES["write12"] + MAX_OUTPUT * RATES["output"]
+    return tokens * RATES["write12"] + output_cap * RATES["output"]
 
 
-def charge(usage, tokens):
+def charge(usage, tokens, output_cap=MAX_OUTPUT):
     """Return the full reservation if the provider cannot account for this row."""
-    envelope = upper(tokens)
+    envelope = upper(tokens, output_cap)
     if not usage:
         return envelope
     ni, no = usage["input_tokens"], usage["output_tokens"]
-    if not 0 <= ni <= tokens or not 0 <= no <= MAX_OUTPUT:
+    if not 0 <= ni <= tokens or not 0 <= no <= output_cap:
         raise ValueError("Provider exceeded the preflight envelope; stop submissions")
     detail = usage.get("input_tokens_details") or {}
     if not {"cached_tokens", "cache_write_tokens"} <= detail.keys():
@@ -69,6 +69,8 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS admissions(at REAL NOT NULL, route TEXT NOT NULL, rows INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS wire_at ON admissions(at);
             CREATE TABLE IF NOT EXISTS wire_state(name TEXT PRIMARY KEY, value REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS studies(name TEXT PRIMARY KEY, sha TEXT NOT NULL,
+              reserved INTEGER NOT NULL, settled INTEGER);
         """)
 
     @contextlib.contextmanager
@@ -84,8 +86,37 @@ class Ledger:
     def committed(self):
         return self.db.execute(
             "SELECT coalesce(sum(coalesce(settled,reserved)),0) - "
-            "(SELECT coalesce(sum(released),0) FROM release_proofs) FROM jobs"
+            "(SELECT coalesce(sum(released),0) FROM release_proofs) + "
+            "(SELECT coalesce(sum(coalesce(settled,reserved)),0) FROM studies) FROM jobs"
         ).fetchone()[0]
+
+    def study(self, name, sha, reservation, settled=None):
+        if (
+            name != "paired-quality-v1"
+            or len(sha) != 64
+            or not 0 < reservation <= 2_000_000_000
+        ):
+            raise ValueError("Not the approved small quality study")
+        if settled is not None and not 0 <= settled <= reservation:
+            raise ValueError("Study charge exceeded its reservation")
+        with self.transaction():
+            row = self.db.execute(
+                "SELECT sha,reserved,settled FROM studies WHERE name=?", (name,)
+            ).fetchone()
+            if row is None:
+                if settled is not None or self.committed() + reservation > CAP - MARGIN:
+                    raise NoRoom("Study was not funded")
+                self.db.execute(
+                    "INSERT INTO studies VALUES(?,?,?,NULL)", (name, sha, reservation)
+                )
+            elif row[:2] != (sha, reservation) or (
+                row[2] is not None and settled not in (None, row[2])
+            ):
+                raise ValueError("Study identity or billing changed")
+            elif settled is not None:
+                self.db.execute(
+                    "UPDATE studies SET settled=? WHERE name=?", (settled, name)
+                )
 
     def release_proven(self, num, sha, old_charge, amount, proof):
         """Append credit for an explicitly rejected, independently metered zero-token request."""

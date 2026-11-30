@@ -17,6 +17,11 @@ def report(root):
     refund = db.execute(
         "SELECT coalesce(sum(released),0) FROM release_proofs"
     ).fetchone()[0]
+    study_paid = study_open = 0
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='studies'").fetchone():
+        study_paid, study_open = db.execute(
+            "SELECT coalesce(sum(settled),0),coalesce(sum(CASE WHEN settled IS NULL THEN reserved ELSE 0 END),0) FROM studies"
+        ).fetchone()
     has_routes = db.execute(
         "SELECT 1 FROM sqlite_master WHERE name='flex_routes' AND type='table'"
     ).fetchone()
@@ -65,9 +70,13 @@ def report(root):
         requested_or_reserved=total,
         valid_labels=valid,
         cloud_verified_labels=archived,
-        metered_or_conservatively_charged_usd=(closed - refund) / 1e9,
-        open_reservation_usd=holds / 1e9,
-        maximum_cost_with_outstanding_usd=(closed - refund + holds) / 1e9,
+        study_only_usd={"settled": study_paid / 1e9, "open": study_open / 1e9},
+        metered_or_conservatively_charged_usd=(closed - refund + study_paid) / 1e9,
+        open_reservation_usd=(holds + study_open) / 1e9,
+        maximum_cost_with_outstanding_usd=(
+            closed - refund + holds + study_paid + study_open
+        )
+        / 1e9,
         per_source={
             s: dict(
                 folds=dict(src[s]),

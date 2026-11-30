@@ -23,6 +23,8 @@ def main():
     guard.mkdir(exist_ok=True)
     with lock(guard), ProcessPoolExecutor(a.workers) as pool:
         while True:
+            if (r / "campaign-stop.json").is_file():
+                break
             with sqlite3.connect(f"file:{r}/budget.sqlite?mode=ro", uri=True) as db:
                 first, used, active = db.execute(
                     "SELECT coalesce(max(num),-1)+1,coalesce(sum(coalesce(settled,reserved)),0),count(*)-count(settled) FROM jobs"

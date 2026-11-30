@@ -25,6 +25,12 @@ def snapshot(root):
             db.execute("""SELECT sum(valid),sum(settled)-(SELECT coalesce(sum(released),0) FROM release_proofs),
         sum(coalesce(settled,reserved))-(SELECT coalesce(sum(released),0) FROM release_proofs) FROM jobs""").fetchone()
         )
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='studies'").fetchone():
+            extra, held = db.execute(
+                "SELECT coalesce(sum(settled),0),coalesce(sum(coalesce(settled,reserved)),0) FROM studies"
+            ).fetchone()
+            paid += extra
+            bound += held
         fgood = db.execute(
             "SELECT coalesce(sum(valid),0) FROM jobs JOIN flex_routes USING(num)"
         ).fetchone()[0]
