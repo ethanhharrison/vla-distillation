@@ -9,7 +9,14 @@ from pipeline.transition_labels.budget import MAX_OUTPUT, MODEL, Ledger, charge,
 from pipeline.transition_labels.common import lines, save, save_lines
 from pipeline.transition_labels.corpus import packs_path
 from pipeline.transition_labels.flex import Controller, Pack, failure, reset_seconds
-from pipeline.transition_labels.rate_probe import Probe, STAGES, choose
+from pipeline.transition_labels.rate_probe import (
+    Pacer,
+    Probe,
+    STAGES,
+    SHAPES,
+    choose,
+    choose_shape,
+)
 from pipeline.transition_labels.request import FIELDS
 
 
@@ -41,6 +48,27 @@ def response(rid, tier="flex"):
 
 
 class DirectTest(unittest.TestCase):
+    def test_pacer_bounds_bursts_and_uses_only_actual_dispatches(self):
+        p = Pacer()
+        self.assertEqual(p.allowance(0, 1200, False, 100), 100)
+        self.assertEqual(p.allowance(1, 1200, True, 100), 9)
+        p.used(6, True)
+        self.assertEqual(p.allowance(1, 1200, True, 2), 2)
+        self.assertEqual(p.allowance(1.1, 1200, True, 100), 5)
+        p.used(5, True)
+        self.assertEqual(p.allowance(600, 1200, True, 100), 9)
+        with self.assertRaises(ValueError):
+            p.used(10, True)
+        self.assertEqual(p.allowance(600, 1200, False, 88), 88)
+        self.assertEqual(p.allowance(600, 1200, True, 100), 0)
+        rows = [
+            dict(limit=s, seconds=60, valid=500 + 100 * s, errors=400) for s in SHAPES
+        ]
+        self.assertEqual(choose_shape(rows)["selected"], 1)
+        self.assertEqual(
+            choose_shape([{**r, "valid": 500} for r in rows])["selected"], 0
+        )
+
     def test_rate_probe_compares_valid_completions_and_survives_restart(self):
         rows = [
             dict(limit=r, seconds=60, valid=300 + 50 * (r == 1200), errors=800)

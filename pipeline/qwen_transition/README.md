@@ -39,6 +39,8 @@ Cloud writes use a zero-generation precondition and verify size, CRC32C and SHA-
 
 The dispatcher can keep two minutes of *runnable* direct requests ready. Groups in which all remaining requests are waiting on their individual retry timers do not count toward this target. Their full reservations stay in the same ledger until they settle. New groups are limited by the dollar cap, verified headroom, storage and a maximum of 128 open direct groups.
 
+An optional second experiment holds the selected rate ceiling constant and alternates bursty and evenly paced dispatch over six four-minute windows. The paced version allows at most 0.45 seconds' worth of starts to accumulate. It is retained only if validated completions/minute improve by over 5% without an appreciable fall in acceptance. Neither variant bypasses the shared wire limiter, retries earlier, or changes a teacher request.
+
 ## Student
 
 * **Parent:** [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/tree/345d467b117d1fd5eda9b879a5988de9ae5f47a7), released BF16 tensors, not Qwen3.5 weights. The model uses the Qwen3.5-MoE architecture. [Pinned MaxText](https://github.com/AI-Hypercomputer/maxtext/tree/5c79cad4a21afd3e7fc6ef9688e6fc56ce317a9e). The 40-layer decoder repeats three GatedDeltaNet layers and one gated GQA layer. Width 2,048, 16 Q/2 KV heads in full attention, 256 routed experts, top 8 plus shared expert. A 27-layer width-1,152 ViT encodes images. Full SFT includes the vision tower and merger, router, experts, embeddings and output head. Additional speculative-decoding MTP tensors are not part of the standard next-token forward.

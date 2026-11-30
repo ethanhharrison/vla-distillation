@@ -19,7 +19,7 @@ from . import batch
 from .budget import Ledger, MAX_OUTPUT, MODEL, charge, upper
 from .campaign import finish_rows
 from .common import lines, save
-from .rate_probe import Probe
+from .rate_probe import Pacer, Probe
 from .request import unpack
 
 
@@ -426,6 +426,8 @@ def run(root):
     ledger = Ledger(root / "budget.sqlite")
     ctrl = Controller()
     probe = Probe(froot)
+    shapes = Probe(froot, shaping=True)
+    pacer = Pacer()
     packs = {}
     pending = {}
     seen_at = 0.0
@@ -446,6 +448,7 @@ def run(root):
     ):
         while True:
             now = time.time()
+            changed = set()
             if now - seen_at >= 2:
                 rows = ledger.db.execute(
                     "SELECT num FROM jobs JOIN flex_routes USING(num) WHERE settled IS NULL ORDER BY num"
@@ -466,6 +469,7 @@ def run(root):
                         )
                     else:
                         packs[n] = Pack(root, n, ledger)
+                        changed.add(n)
                 seen_at = now
             if (froot / "DISABLE").exists() and not ctrl.stop:
                 ctrl.stop = "Operator disabled direct routing"
@@ -509,12 +513,15 @@ def run(root):
                     pack.retry_unavailable(rid, evidence, now + delay)
                 else:
                     pack.done(rid, evidence)
+                    changed.add(pack.n)
             if ctrl.stop:
                 if not (froot / "halt.json").exists():
                     save(froot / "halt.json", {"reason": ctrl.stop, "at": now})
                 for pack in packs.values():
                     pack.retire_unsent()
-            for n, pack in list(packs.items()):
+                changed.update(packs)
+            for n in changed:
+                pack = packs[n]
                 if pack.counts().get("done", 0) == pack.c["count"]:
                     pack.finish(ledger)
                     del packs[n]
@@ -525,6 +532,9 @@ def run(root):
             )
             healthy = distinct and ctrl.rpm >= 680 and not ctrl.stop
             target = probe.target(now, ctrl.ok, ctrl.errors, healthy)
+            shape = bool(
+                shapes.target(now, ctrl.ok, ctrl.errors, healthy and probe.decision)
+            )
             direct_rpm = (
                 min(target, ctrl.verified_direct_ceiling) if healthy else ctrl.rpm
             )
@@ -545,6 +555,8 @@ def run(root):
                     distinct_quotas=distinct,
                     probe_stage=len(probe.rows),
                     probe_ceiling=target,
+                    paced=shape,
+                    shape_stage=len(shapes.rows),
                     width=ctrl.width,
                     inflight=len(pending),
                     pending_packs=len(packs),
@@ -569,20 +581,33 @@ def run(root):
                 and not (froot / "DRAIN").exists()
                 and now >= ctrl.blocked_until
             ):
+                slots = pacer.allowance(
+                    time.monotonic(),
+                    direct_rpm,
+                    shape,
+                    max(0, ctrl.width - len(pending)),
+                )
+                issued = 0
+                no_admission = False
                 for pack in packs.values():
-                    while len(pending) < ctrl.width:
+                    if issued >= slots or no_admission:
+                        break
+                    while issued < slots:
                         row = pack.next_ready(now)
-                        if not row or not ledger.admit(
+                        if not row:
+                            break
+                        if not ledger.admit(
                             "flex", 1, direct_limit=direct_rpm, distinct=distinct
                         ):
+                            no_admission = True
                             break
                         rid, _, prior = row
                         body = pack.claim(row)
                         tries = prior + 1
                         future = pool.submit(send, api, rid, tries, body)
                         pending[future] = (pack, rid, tries)
-                    if len(pending) >= ctrl.width:
-                        break
+                        issued += 1
+                pacer.used(issued, shape)
             if pending:
                 wait(pending, timeout=0.3, return_when=FIRST_COMPLETED)
             else:
