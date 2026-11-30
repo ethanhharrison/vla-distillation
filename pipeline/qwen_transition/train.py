@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -163,8 +164,16 @@ def integrate(manifest, tok, cache, qualification=None):
 
     train_utils.setup_train_loop = restored
     save = checkpointing.maybe_save_checkpoint
+    finished_at = []
 
     def milestones(manager, state, config, it, step=None):
+        if qualification and step is not None:
+            from flax import nnx
+
+            # Upstream host dispatch time is asynchronous. Include data delivery
+            # and all device work, not just time the host needed to enqueue it.
+            jax.block_until_ready(nnx.state(state))
+            finished_at.append(time.perf_counter())
         if qualification and step is not None and int(step) + 1 == config.steps:
             from .probes import adam_groups
             from jax.experimental import multihost_utils
@@ -178,6 +187,12 @@ def integrate(manifest, tok, cache, qualification=None):
             )
             maxima = values.reshape(-1, len(keys)).max(axis=0)
             passed = bool(np.isfinite(values).all() and (maxima > 0).all())
+            gaps = (
+                np.asarray(multihost_utils.process_allgather(np.diff(finished_at)))
+                .reshape(-1, len(finished_at) - 1)
+                .max(axis=0)
+            )
+            steady = gaps[1:]
             info = dict(
                 passed=passed,
                 hf_revision=REVISION,
@@ -191,6 +206,12 @@ def integrate(manifest, tok, cache, qualification=None):
                 math=math_signature(config),
                 step=config.steps,
                 adam_first_moment_max=dict(zip(keys, maxima.tolist(), strict=True)),
+                synchronized_step_seconds=gaps.tolist(),
+                unprofiled_median_seconds=(
+                    float(np.median(steady))
+                    if len(steady) and not config.profiler
+                    else None
+                ),
             )
             if jax.process_index() == 0:
                 qualification.write_text(json.dumps(info, indent=2) + "\n")
@@ -487,8 +508,10 @@ def training_options(a, m, steps):
         save_checkpoint_on_start=False,
         save_checkpoint_on_completion=(a.mode == "train"),
         async_checkpointing=True,
-        eval_interval=m["half_steps"] if a.mode == "train" else -1,
-        eval_start_step=m["half_steps"] - 1,
+        eval_interval=m["half_steps"]
+        if a.mode == "train"
+        else (steps if a.mode == "qualify" else -1),
+        eval_start_step=(m["half_steps"] if a.mode == "train" else steps) - 1,
         eval_steps=(sum(x["n"] for x in m["files"]["val"]) + BATCH - 1) // BATCH,
         log_period=1 if a.mode != "train" else 10,
         gcs_metrics=True,
