@@ -24,6 +24,7 @@ from .data import SLOTS
 from .metering import reconcile
 from . import prefix_cache
 from . import spool_io
+from . import funding
 from .request import Prompt, unpack
 
 
@@ -621,9 +622,10 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 "SELECT coalesce(max(num),-1)+1 FROM jobs"
             ).fetchone()[0]
             jobs = []
-            n_direct = ledger.db.execute(
-                "SELECT count(*) FROM jobs JOIN flex_routes USING(num) WHERE settled IS NULL"
-            ).fetchone()[0]
+            open_flex = ledger.db.execute(
+                "SELECT num,total FROM jobs JOIN flex_routes USING(num) WHERE settled IS NULL"
+            ).fetchall()
+            n_direct = len(open_flex)
             newly_reserved = 0
             stopped = (root / "PAUSE_NEW").exists()
             # A shared volume can fill independently of the campaign. Continue
@@ -665,22 +667,18 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 and direct_health
                 and not (root / "flex" / "DRAIN").exists()
             ):
-                depth = min(48, direct_health["target_packs"])
-                # Open Batch files can take hours to settle. Don't tie up the
-                # last funds in that queue while a quicker, cheaper worker is
-                # already producing labels. Existing obligations stay reserved.
-                if (
-                    (pending or n_direct)
-                    and depth >= 6
-                    and direct_health.get("direct_rpm", 0) >= 400
-                ):
-                    unfunded = max(0, min(32, depth + 8) - n_direct)
-                    available_money = CAP - MARGIN - ledger.committed()
-                    pack_bound = 240 * upper(5000)
-                    room = max(0, available_money - 2 * unfunded * pack_bound)
-                    routes = routes[: room // pack_bound]
-                if CAP - MARGIN - ledger.committed() > 2 * 240 * upper(5000):
-                    routes.extend(["flex"] * min(2, max(0, depth - n_direct)))
+                ready = None
+                if distinct and (root / "flex" / "ALLOW_READY_BACKLOG").is_file():
+                    ready = funding.available_rows(root, open_flex, time.time())
+                routes = funding.routes(
+                    len(routes),
+                    direct_health["target_packs"],
+                    n_direct,
+                    CAP - MARGIN - ledger.committed(),
+                    bool(pending or n_direct),
+                    ready=ready,
+                    rate=direct_health.get("probe_ceiling", 900),
+                )
             for idx, route in enumerate(routes[: max(0, job_limit - next_n)]):
                 n = next_n + idx
                 remaining = CAP - MARGIN - ledger.committed()

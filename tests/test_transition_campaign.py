@@ -16,6 +16,49 @@ from pipeline.transition_labels.metering import unused
 
 
 class SpendingTest(unittest.TestCase):
+    def test_only_runnable_and_not_yet_installed_work_counts(self):
+        import sqlite3
+        from pipeline.transition_labels.funding import available_rows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sp = root / "spool/000007"
+            sp.mkdir(parents=True)
+            con = sqlite3.connect(sp / "flex-attempts.sqlite")
+            con.execute("create table items(state text, ready real)")
+            con.executemany(
+                "insert into items values (?,?)",
+                [
+                    ("ready", 10),
+                    ("ready", 90),
+                    ("ready", 10),
+                    ("intent", 0),
+                    ("done", 0),
+                ],
+            )
+            con.commit()
+            con.close()
+            self.assertEqual(available_rows(root, [(7, 5), (8, 240)], 20), 242)
+            self.assertEqual(available_rows(root, [(7, 5)], 100), 3)
+            with self.assertRaises(ValueError):
+                available_rows(root, [(7, 4)], 20)
+
+    def test_tail_funding_does_not_spend_reserved_money_or_prevent_final_file(self):
+        from pipeline.transition_labels.funding import routes
+
+        b = 240 * upper(5000)
+        self.assertEqual(
+            routes(3, 48, 48, 200 * b, True, ready=90, rate=1400),
+            ["flex"] * 6 + ["batch"] * 3,
+        )
+        self.assertEqual(
+            routes(3, 48, 48, 200 * b, True, ready=2801, rate=1400), ["batch"] * 3
+        )
+        self.assertEqual(routes(3, 48, 128, 200 * b, True, ready=0), ["batch"] * 3)
+        self.assertEqual(routes(3, 40, 40, 5 * b, True, ready=0), ["flex"] * 2)
+        self.assertEqual(routes(1, 10, 0, 10000, False, ready=0), ["batch"])
+        self.assertEqual(routes(0, 48, 48, 200 * b, True), [])
+
     def test_idle_direct_capacity_does_not_throttle_batch(self):
         from pipeline.transition_labels.campaign import batch_headroom
 
