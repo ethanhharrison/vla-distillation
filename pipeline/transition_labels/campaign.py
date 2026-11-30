@@ -321,12 +321,20 @@ def pace(root, ledger, active, window):
     ).fetchall()
     good, bad = sum(x[0] for x in recent), sum(x[1] for x in recent)
     strict = bad > max(3, 0.015 * (good + bad))
+    target = 6 if good < 120 else 12 if good < 720 else 24 if good < 2000 else 40
+    # Batch scheduling can leave accepted files waiting for many minutes.
+    # Grow the backlog, not the admission rate, after independent clean files
+    # confirm the model is serving. Never grow on an empty/stuck queue.
+    age = time.time() - begin.stat().st_mtime
+    if bad == 0 and sum(c > 0 for c, _ in recent) >= 3:
+        if age >= 20 * 60 and good >= 240:
+            target = 40
+        elif age >= 10 * 60 and good >= 60:
+            target = max(target, 24)
     available = (
         min(3, active) - ledger.recently_finished(window)
         if strict
-        else min(
-            active, 6 if good < 120 else 12 if good < 720 else 24 if good < 2000 else 40
-        )
+        else min(active, target)
     )
     # Leave clearance below 1,000 requests/minute. Batch execution times vary,
     # so go back to the conservative slot limit if the recent acceptance rate drops.

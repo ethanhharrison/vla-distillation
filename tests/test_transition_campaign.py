@@ -16,6 +16,26 @@ from pipeline.transition_labels.metering import unused
 
 
 class SpendingTest(unittest.TestCase):
+    def test_slow_accepted_batches_expand_backlog_but_not_admission_rate(self):
+        import os
+        import time
+        from pipeline.transition_labels.campaign import pace
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            ledger = Ledger(root / "db")
+            self.assertEqual(pace(root, ledger, 40, 65), (6, 1))
+            then = time.time() - 1800
+            os.utime(root / "paced-start.json", (then, then))
+            self.assertEqual(pace(root, ledger, 40, 65), (6, 1))
+            ledger.db.executemany(
+                "INSERT INTO progress VALUES (?,80,0)", [(0,), (1,), (2,)]
+            )
+            (root / "last-admission.json").touch()
+            self.assertEqual(pace(root, ledger, 40, 65), (40, 0))
+            ledger.db.execute("UPDATE progress SET failed=40 WHERE num=1")
+            self.assertEqual(pace(root, ledger, 40, 65), (3, 0))
+
     def test_release_requires_independent_meter_and_explicit_rejection(self):
         rows = [
             dict(
