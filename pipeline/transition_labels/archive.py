@@ -134,6 +134,22 @@ def main():
     ]
     with ThreadPoolExecutor(a.workers) as pool:
         list(pool.map(lambda p: publish(root, bucket, p), todo))
+
+    def publish_meter(p):
+        entry = put(bucket, p, f"annotations/{p.parent.name}/metering.json")
+        save(p.parent / "meter-archive.json", entry)
+
+    with ThreadPoolExecutor(a.workers) as pool:
+        list(
+            pool.map(
+                publish_meter,
+                (
+                    p
+                    for p in (root / "labels").glob("*/metering.json")
+                    if not (p.parent / "meter-archive.json").exists()
+                ),
+            )
+        )
     print("Published and verified", len(todo), "new regional result packs", flush=True)
 
 

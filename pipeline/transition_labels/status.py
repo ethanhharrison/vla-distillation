@@ -1,0 +1,82 @@
+"""Read-only report of accepted samples and metered/maximum outstanding teacher spend."""
+
+import argparse
+import json
+import sqlite3
+from collections import Counter, defaultdict
+from pathlib import Path
+from .common import lines, save
+
+
+def report(root):
+    db = sqlite3.connect(f"file:{root / 'budget.sqlite'}?mode=ro", uri=True)
+    db.execute("BEGIN")
+    jobs, total, valid, closed, holds = db.execute(
+        "SELECT count(*),coalesce(sum(total),0),coalesce(sum(valid),0),coalesce(sum(settled),0),coalesce(sum(case when settled is null then reserved else 0 end),0) FROM jobs"
+    ).fetchone()
+    refund = db.execute(
+        "SELECT coalesce(sum(released),0) FROM release_proofs"
+    ).fetchone()[0]
+    # Take only the receipt set represented in this particular ledger snapshot.
+    complete = db.execute(
+        "SELECT num,valid FROM jobs WHERE settled IS NOT NULL ORDER BY num"
+    ).fetchall()
+    db.close()
+    src = defaultdict(Counter)
+    ep = defaultdict(set)
+    lab = defaultdict(set)
+    shard = defaultdict(set)
+    anchors = defaultdict(Counter)
+    classes = {}
+    archived = 0
+    for n, count in complete:
+        p = root / "labels" / f"{n:06d}"
+        observed = 0
+        for row in lines(p / "labels.jsonl"):
+            src[row["source"]][row["fold"]] += 1
+            prov = row["provenance"]
+            key = prov["identity"]
+            source = row["source"]
+            if classes.setdefault(key, row["fold"]) != row["fold"]:
+                raise ValueError("Trajectory crossed split")
+            ep[source].add(key)
+            lab[source].add(prov["org"])
+            shard[source].add(prov["origin"])
+            anchors[source][
+                min(3, 4 * prov["retained_start"] // max(1, prov["eligible"]))
+            ] += 1
+            observed += 1
+        if observed != count:
+            raise ValueError(f"Receipt/annotation mismatch in {n}")
+        if (p / "archive.json").exists():
+            archived += count
+    return dict(
+        batch_files=jobs,
+        requested_or_reserved=total,
+        valid_labels=valid,
+        cloud_verified_labels=archived,
+        metered_or_conservatively_charged_usd=(closed - refund) / 1e9,
+        open_reservation_usd=holds / 1e9,
+        maximum_cost_with_outstanding_usd=(closed - refund + holds) / 1e9,
+        per_source={
+            s: dict(
+                folds=dict(src[s]),
+                distinct_trajectories=len(ep[s]),
+                distinct_orgs=len(lab[s]),
+                distinct_tfrecords=len(shard[s]),
+                anchor_quartiles=[anchors[s][q] for q in range(4)],
+            )
+            for s in sorted(src)
+        },
+    )
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("root", type=Path)
+    p.add_argument("--json", type=Path)
+    a = p.parse_args()
+    r = report(a.root)
+    if a.json:
+        save(a.json, r)
+    print(json.dumps(r, indent=2))
