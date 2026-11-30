@@ -13,6 +13,20 @@ from pipeline.transition_labels.records import checked_bucket
 from .dataset import BATCH
 from .example import HEIGHT, WIDTH, REVISION, patch_layout
 
+NUMERICS = {
+    "native": dict(attention="flash", float32_gate_logits=False),
+    "router-f32": dict(attention="flash", float32_gate_logits=True),
+    "dot-diagnostic": dict(attention="dot_product", float32_gate_logits=False),
+}
+
+
+def math_signature(config):
+    return dict(
+        attention=str(config.attention),
+        float32_router=bool(config.float32_gate_logits),
+        gdn="tokamax" if config.use_tokamax_gdn else "jax",
+    )
+
 UPSTREAM = {
     "layers/encoders.py": "721e9a6bea26b66c29cfea87b27ae4f5f8def6565cba2bcb96db96f2f2b72d89",
     "trainers/pre_train/train.py": "65fa91e9f29ebe5b331f9f5b8cb4e93db2551ed0b1eadbd6dbba746d3c205e25",
@@ -153,6 +167,7 @@ def integrate(manifest, tok, cache, qualification=None):
                 seq_len=config.max_target_length,
                 remat=config.remat_policy,
                 gdn_kernel="tokamax" if config.use_tokamax_gdn else "jax",
+                math=math_signature(config),
                 step=config.steps,
                 adam_first_moment_max=dict(zip(keys, maxima.tolist(), strict=True)),
             )
@@ -234,12 +249,17 @@ def compare(config, gold, report, batch=BATCH):
     r = log_softmax(ref, axis=-1)
     kl = np.sum(np.exp(r) * (r - g), axis=-1)
     tops = np.argmax(got, axis=1) == np.argmax(ref, axis=1)
+    labels = z["targets"][z["positions"]]
+    idx = np.arange(len(labels))
     info = dict(
         hf_revision=REVISION,
         platform=jax.devices()[0].platform,
         gdn_kernel="tokamax" if config.use_tokamax_gdn else "jax",
         kl=kl.tolist(),
         top1=tops.tolist(),
+        reference_token_nll=(-r[idx, labels]).tolist(),
+        target_token_nll=(-g[idx, labels]).tolist(),
+        math=math_signature(config),
         passed=bool(np.isfinite(kl).all() and max(kl) < 0.025),
     )
     if jax.process_index() == 0:
@@ -264,6 +284,7 @@ def main():
     p.add_argument("--tiles", type=int, choices=[1, 2, 4], default=2)
     p.add_argument("--remat", choices=("full", "minimal", "none"), default="full")
     p.add_argument("--gdn-kernel", choices=("jax", "tokamax"), default="jax")
+    p.add_argument("--numerics", choices=tuple(NUMERICS), default="router-f32")
     p.add_argument("--steps", type=int, default=10, help="Qualification only")
     p.add_argument("--cache", type=Path, default=Path("/tmp/droid-q36-shards"))
     p.add_argument("--gold", type=Path)
@@ -305,16 +326,20 @@ def main():
         if not a.gate or not a.training_check:
             raise ValueError("Both verification records are required")
         g = json.loads(a.gate.read_text())
+        profile = NUMERICS[a.numerics]
+        signature = dict(attention=profile["attention"], float32_router=profile["float32_gate_logits"], gdn=a.gdn_kernel)
         if (
             not g["passed"]
             or g["hf_revision"] != REVISION
             or g["platform"] != "tpu"
             or g["gdn_kernel"] != a.gdn_kernel
+            or g.get("math") != signature
+            or a.numerics == "dot-diagnostic"
         ):
             raise ValueError("Wrong or failed logit gate")
         if a.mode == "train":
             check = json.loads(a.training_check.read_text())
-            if not check["passed"] or [
+            if not check["passed"] or check.get("math") != signature or [
                 check[k]
                 for k in (
                     "hf_revision",
@@ -386,7 +411,7 @@ def training_options(a, m, steps):
         freeze_vision_encoder_params=False,
         scan_layers=True,
         enable_dropout=False,
-        attention="flash",
+        **NUMERICS[a.numerics],
         attention_type="global",
         packing=False,
         dataset_type="synthetic",

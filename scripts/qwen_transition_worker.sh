@@ -69,4 +69,5 @@ exec "$py" -u -m pipeline.qwen_transition.train "$Q36_PHASE" --manifest "$root/a
   --output "$base/training" --name "$Q36_RUN" --devices "$Q36_DEVICES" --slices "$Q36_SLICES" \
   --expert "${Q36_EXPERT:-8}" --tiles "${Q36_TILES:-2}" --steps "${Q36_QUALIFY_STEPS:-10}" \
   --remat "${Q36_REMAT:-full}" --gdn-kernel "${Q36_GDN_KERNEL:-jax}" \
+  --numerics "${Q36_NUMERICS:?}" \
   --cache "$root/data" --gold "$root/assets/golden.npz" --gate "$gate" --training-check "$backward" "${extra[@]}"

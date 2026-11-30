@@ -6,7 +6,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from .train import integrate, pin_root, training_options, vision_interface
+from .train import NUMERICS, integrate, pin_root, training_options, vision_interface
 
 
 def main():
@@ -22,6 +22,7 @@ def main():
     p.add_argument("--tiles", type=int, default=2)
     p.add_argument("--remat", choices=("full", "minimal", "none"), default="full")
     p.add_argument("--gdn-kernel", choices=("jax", "tokamax"), default="jax")
+    p.add_argument("--numerics", choices=tuple(NUMERICS), default="router-f32")
     p.add_argument(
         "--length", type=int, help="Optional longer, tile-aligned shape to compile"
     )
@@ -70,6 +71,7 @@ def main():
             length=m["seq_len"],
             remat=a.remat,
             gdn_kernel=a.gdn_kernel,
+            numerics=a.numerics,
             peak_bytes=stats.peak_memory_in_bytes,
             temporary_bytes=stats.temp_size_in_bytes,
             argument_bytes=stats.argument_size_in_bytes,

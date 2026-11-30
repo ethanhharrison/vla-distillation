@@ -28,7 +28,8 @@ def receipt(path, kind):
 
 
 def env(
-    releases, phase, name, manifest, devices, slices, expert, tiles, remat, gdn, trace
+    releases, phase, name, manifest, devices, slices, expert, tiles, remat, gdn, trace,
+    numerics="router-f32",
 ):
     if (
         not re.fullmatch("[A-Za-z0-9_-]+", name)
@@ -46,6 +47,7 @@ def env(
         TILES=tiles,
         REMAT=remat,
         GDN_KERNEL=gdn,
+        NUMERICS=numerics,
         TRACE=int(trace),
     )
 
@@ -115,6 +117,7 @@ if __name__ == "__main__":
     p.add_argument("--tiles", type=int, default=2)
     p.add_argument("--remat", choices=("full", "minimal", "none"), default="full")
     p.add_argument("--gdn-kernel", choices=("jax", "tokamax"), default="jax")
+    p.add_argument("--numerics", choices=("native", "router-f32", "dot-diagnostic"), default="router-f32")
     p.add_argument("--trace", action="store_true")
     a = p.parse_args()
     atomic(
@@ -131,5 +134,6 @@ if __name__ == "__main__":
             a.remat,
             a.gdn_kernel,
             a.trace,
+            a.numerics,
         ),
     )
