@@ -45,3 +45,36 @@ Cloud writes use a zero-generation precondition and verify size, CRC32C and SHA-
 3. `reference` compares the input IDs, four image tensors, M-RoPE positions and masked targets with Transformers. It saves BF16 full-vocabulary logits at three answer positions. `train gold` compares against these after restore. `train qualify` takes real optimizer updates and checks Adam first moments in each major component. Enable XLA/TPU profiling for topology and throughput comparisons.
 4. Use only a verified **BOUND TPU Master grant**. Check allocation IDs, then run `scripts/qwen_transition_worker.sh` on every worker. Stage the portable runtime, source, tokenizer, manifest, golden inputs and initial checkpoint in the same region. No non-TPU VMs or disks. Production refuses an unfrozen dataset, failed logit gate or an unmatched backward/placement qualification. Keep release pins, timing, actual hardware and restart instructions in the private handoff.
 5. `aot` cross-compiles the real multimodal train step for a specified v5p topology without a TPU allocation. `cpu_reference` separately compares the converted model with the actual HF model, and does not stand in for the required TPU check. `release` generates the worker env from SHA-verified release manifests. `seal_watch` waits for complete annotation and the immutable cloud archive. `metrics` relays only production scalars to the verified Berkeley W&B entity; no credentials or W&B calls in the TPU steps.
+
+## Hardware qualification (not a production checkpoint)
+
+On a native 32-chip v5p in East5, the released PyTorch BF16 model and the
+converted model agreed on the top token at all six checked answer positions
+across two independent, four-image examples. We compared the entire vocabulary
+at each position. The worst KL was 0.00947 with FP32 router projections versus
+0.0534 on the first example with BF16 routing; both used TPU Flash attention.
+Keep the router in FP32. Ordinary activations and expert matmuls remain BF16.
+
+The two real-data checks each started fresh from the parent checkpoint. In
+the unprofiled repeat, batch 256, length 1,024, expert parallelism 4, full
+rematerialization and two vocabulary tiles took **5.09 s per update** (median
+after warmup, synchronized across eight workers; measured range 5.04-5.12 s).
+Compiled HBM footprint was 64.64 GiB per chip. All 35,107,181,936 standard
+parameters restored as FP32 masters. Adam first moments were finite and
+nonzero for every audited component. After ten updates, the separate 48-row
+holdout scored 0.807 nats per answer/end token. This checks plumbing, not
+caption quality or expected final validation performance.
+
+For a different placement, compile with the measured manifest length and
+repeat the real backward check. The 1,408-token native 128-chip case compiled
+with minimal rematerialization and expert parallelism 8 at about 61.1 GiB per
+chip; that is not a measured step time. The Flash block is the greatest common
+divisor of the context length and 512 (at least 128) for both forward and
+backward. Supply `--trace` to collect a separate profiler capture; its stop
+boundary can take minutes and should never count as steady-state throughput.
+
+Use `bash scripts/package_qwen_transition.sh <out-directory>` with the project
+Python selected via `PYTHON` to build from committed source and smoke-test that
+exact tarball. The process writing gate files is **JAX process zero**, not
+necessarily TPU VM worker zero. A production grant, frozen final manifest,
+and matching real-data qualification are all independently required.
