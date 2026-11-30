@@ -27,6 +27,12 @@ def main():
                 first, used, active = db.execute(
                     "SELECT coalesce(max(num),-1)+1,coalesce(sum(coalesce(settled,reserved)),0),count(*)-count(settled) FROM jobs"
                 ).fetchone()
+                if db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='release_proofs'"
+                ).fetchone():
+                    used -= db.execute(
+                        "SELECT coalesce(sum(released),0) FROM release_proofs"
+                    ).fetchone()[0]
             if CAP - MARGIN - used < upper(4000) and not active:
                 break
             todo = [

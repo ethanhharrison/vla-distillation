@@ -60,6 +60,7 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS release_proofs(num INTEGER PRIMARY KEY, sha TEXT NOT NULL,
               released INTEGER NOT NULL, proof TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS terminal_clock(num INTEGER PRIMARY KEY, observed REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS progress(num INTEGER PRIMARY KEY, complete INTEGER NOT NULL, failed INTEGER NOT NULL);
         """)
 
     @contextlib.contextmanager

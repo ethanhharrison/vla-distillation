@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import re
+from collections import Counter
 from pathlib import Path
 
 from .train import integrate, pin_root, training_options, vision_interface
@@ -14,12 +16,21 @@ def main():
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--tokenizer", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--devices", type=int, choices=(64, 128, 256), required=True)
+    p.add_argument("--devices", type=int, choices=(32, 64, 128, 256), required=True)
     p.add_argument("--slices", type=int, choices=(1, 2), default=1)
     p.add_argument("--expert", type=int, default=8)
     p.add_argument("--tiles", type=int, default=2)
+    p.add_argument("--remat", choices=("full", "minimal", "none"), default="full")
+    p.add_argument("--gdn-kernel", choices=("jax", "tokamax"), default="jax")
+    p.add_argument(
+        "--length", type=int, help="Optional longer, tile-aligned shape to compile"
+    )
     a = p.parse_args()
     m = json.loads(a.manifest.read_text())
+    if a.length:
+        if a.length % 128 or a.length < m["max_actual_tokens"]:
+            raise ValueError("Cannot truncate inputs")
+        m["seq_len"] = a.length
     if not a.output.is_absolute() or not a.tokenizer.is_dir():
         raise ValueError("AOT expects campus files only")
     a.mode = "qualify"
@@ -38,6 +49,38 @@ def main():
     root = pin_root()
     vision_interface()
     integrate(m, None, None)
+    native = train_compile.jit_and_compile
+
+    def inspect(*args, **kwargs):
+        compiled = native(*args, **kwargs)
+        stats = compiled.memory_analysis()
+        cost = compiled.cost_analysis()
+        text = compiled.as_text() or ""
+        collectives = Counter(
+            re.findall(
+                r"\b(all-gather(?:-start|-done)?|all-to-all(?:-start|-done)?|all-reduce(?:-start|-done)?|reduce-scatter(?:-start|-done)?|collective-permute(?:-start|-done)?)\(",
+                text,
+            )
+        )
+        out = dict(
+            devices=a.devices,
+            slices=a.slices,
+            expert=a.expert,
+            tiles=a.tiles,
+            length=m["seq_len"],
+            remat=a.remat,
+            gdn_kernel=a.gdn_kernel,
+            peak_bytes=stats.peak_memory_in_bytes,
+            temporary_bytes=stats.temp_size_in_bytes,
+            argument_bytes=stats.argument_size_in_bytes,
+            flops=cost.get("flops"),
+            collective_ops=dict(collectives),
+            hlo_chars=len(text),
+        )
+        (a.output / "compile.json").write_text(json.dumps(out, indent=2) + "\n")
+        return compiled
+
+    train_compile.jit_and_compile = inspect
     train_compile.main(
         [
             "aot",

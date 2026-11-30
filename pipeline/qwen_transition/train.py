@@ -98,6 +98,22 @@ def integrate(manifest, tok, cache, qualification=None):
             raise RuntimeError(
                 "Neither initial checkpoint nor full training state was restored"
             )
+        from flax import nnx
+
+        # Orbax must deliver FP32 trainable masters, not BF16 leaves whose
+        # small Adam updates silently round away. This inspects no host values.
+        params = loaded[0]["model"].filter(nnx.Param).to_pure_dict()
+        leaves = jax.tree_util.tree_leaves(params)
+        total = sum(v.size for v in leaves)
+        if not 34_000_000_000 < total < 37_000_000_000 or any(
+            v.dtype != jnp.float32 for v in leaves
+        ):
+            from collections import Counter
+
+            raise ValueError(
+                f"Unexpected trainable parameter count/dtypes: {total}, {Counter(str(v.dtype) for v in leaves)}"
+            )
+        print(f"Verified {total:,} FP32 trainable parameters", flush=True)
         return loaded
 
     maxtext_utils.setup_training_state = require_pretrained
@@ -134,6 +150,9 @@ def integrate(manifest, tok, cache, qualification=None):
                 slices=config.num_slices,
                 expert=config.ici_expert_parallelism,
                 tiles=config.num_vocab_tiling,
+                seq_len=config.max_target_length,
+                remat=config.remat_policy,
+                gdn_kernel="tokamax" if config.use_tokamax_gdn else "jax",
                 step=config.steps,
                 adam_first_moment_max=dict(zip(keys, maxima.tolist(), strict=True)),
             )
@@ -217,6 +236,8 @@ def compare(config, gold, report, batch=BATCH):
     tops = np.argmax(got, axis=1) == np.argmax(ref, axis=1)
     info = dict(
         hf_revision=REVISION,
+        platform=jax.devices()[0].platform,
+        gdn_kernel="tokamax" if config.use_tokamax_gdn else "jax",
         kl=kl.tolist(),
         top1=tops.tolist(),
         passed=bool(np.isfinite(kl).all() and max(kl) < 0.025),
@@ -241,6 +262,8 @@ def main():
     p.add_argument("--slices", type=int, default=1)
     p.add_argument("--expert", type=int, choices=[1, 2, 4, 8, 16], default=8)
     p.add_argument("--tiles", type=int, choices=[1, 2, 4], default=2)
+    p.add_argument("--remat", choices=("full", "minimal", "none"), default="full")
+    p.add_argument("--gdn-kernel", choices=("jax", "tokamax"), default="jax")
     p.add_argument("--steps", type=int, default=10, help="Qualification only")
     p.add_argument("--cache", type=Path, default=Path("/tmp/droid-q36-shards"))
     p.add_argument("--gold", type=Path)
@@ -282,14 +305,37 @@ def main():
         if not a.gate or not a.training_check:
             raise ValueError("Both verification records are required")
         g = json.loads(a.gate.read_text())
-        if not g["passed"] or g["hf_revision"] != REVISION:
+        if (
+            not g["passed"]
+            or g["hf_revision"] != REVISION
+            or g["platform"] != "tpu"
+            or g["gdn_kernel"] != a.gdn_kernel
+        ):
             raise ValueError("Wrong or failed logit gate")
         if a.mode == "train":
             check = json.loads(a.training_check.read_text())
             if not check["passed"] or [
                 check[k]
-                for k in ("hf_revision", "devices", "slices", "expert", "tiles")
-            ] != [REVISION, a.devices, a.slices, a.expert, a.tiles]:
+                for k in (
+                    "hf_revision",
+                    "devices",
+                    "slices",
+                    "expert",
+                    "tiles",
+                    "seq_len",
+                    "remat",
+                    "gdn_kernel",
+                )
+            ] != [
+                REVISION,
+                a.devices,
+                a.slices,
+                a.expert,
+                a.tiles,
+                m["seq_len"],
+                a.remat,
+                a.gdn_kernel,
+            ]:
                 raise ValueError("No prior successful training check on this placement")
     if a.mode == "qualify" and m["windows"] < 2048:
         raise ValueError("Need >=2,048 real samples for throughput qualification")
@@ -336,6 +382,7 @@ def training_options(a, m, steps):
         model_name="qwen3.5-35b-a3b",
         use_multimodal=True,
         use_sft=True,
+        sft_train_on_completion_only=True,
         freeze_vision_encoder_params=False,
         scan_layers=True,
         enable_dropout=False,
@@ -365,7 +412,8 @@ def training_options(a, m, steps):
         megablox=True,
         capacity_factor=-1.0,
         load_balance_loss_weight=0.0,
-        remat_policy="full",
+        remat_policy=a.remat,
+        use_tokamax_gdn=a.gdn_kernel == "tokamax",
         num_vocab_tiling=1 if a.mode == "gold" else a.tiles,
         learning_rate=1e-5,
         adam_b1=0.9,

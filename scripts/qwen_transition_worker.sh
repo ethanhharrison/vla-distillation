@@ -14,6 +14,8 @@ zone=$(curl -fsS --noproxy '*' --max-time 5 -H 'Metadata-Flavor: Google' \
 [[ ${zone##*/} == us-east5-? ]] || { printf 'Refusing non-East5 worker: %s\n' "$zone" >&2; exit 1; }
 [[ $(gcloud storage buckets describe gs://pranav-us-east5 --format='value(location)') == US-EAST5 ]]
 mkdir -p "$root"/{assets,logs,gates,data}
+exec 9>"$root/worker.lock"
+flock -n 9 || { printf 'Another Qwen worker already owns this host.\n' >&2; exit 1; }
 get() {
   local rel=$1 sha=$2 target=$3
   [[ $rel != /* && $rel != *..* && $rel != *://* && $sha =~ ^[a-f0-9]{64}$ ]]
@@ -42,11 +44,12 @@ py="$root/runtime-$Q36_RUNTIME_SHA/bin/python3.12"
 export PYTHONPATH="$root/code-$Q36_CODE_SHA" HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2
 export JAX_COMPILATION_CACHE_DIR="$root/xla-cache"
+"$py" -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["kind"]=="tokenizer" and len(m["entries"])==5
+for name,r in m["entries"].items():
+ assert "/" not in name and r["uri"].startswith(sys.argv[2]+"/");print(r["uri"][len(sys.argv[2])+1:],r["sha256"],name)' "$root/assets/tokenizer-map.json" "$base" >"$root/assets/tokenizer-list.tmp"
 while read -r rel sha name; do
   get "$rel" "$sha" "$root/assets/tokenizer/$name"
-done < <("$py" -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["kind"]=="tokenizer" and len(m["entries"])==5
-for name,r in m["entries"].items():
- assert "/" not in name and r["uri"].startswith(sys.argv[2]+"/");print(r["uri"][len(sys.argv[2])+1:],r["sha256"],name)' "$root/assets/tokenizer-map.json" "$base")
+done <"$root/assets/tokenizer-list.tmp"
 gate="$root/gates/gold.json"
 backward="$root/gates/qualify.json"
 if [[ $Q36_PHASE != gold ]]; then get "$Q36_GATE_PATH" "$Q36_GATE_SHA" "$gate"; fi
@@ -65,4 +68,5 @@ exec "$py" -u -m pipeline.qwen_transition.train "$Q36_PHASE" --manifest "$root/a
   --initial "$base/qwen/345d467b117d1fd5eda9b879a5988de9ae5f47a7/scanned/0/items" \
   --output "$base/training" --name "$Q36_RUN" --devices "$Q36_DEVICES" --slices "$Q36_SLICES" \
   --expert "${Q36_EXPERT:-8}" --tiles "${Q36_TILES:-2}" --steps "${Q36_QUALIFY_STEPS:-10}" \
+  --remat "${Q36_REMAT:-full}" --gdn-kernel "${Q36_GDN_KERNEL:-jax}" \
   --cache "$root/data" --gold "$root/assets/golden.npz" --gate "$gate" --training-check "$backward" "${extra[@]}"

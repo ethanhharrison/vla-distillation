@@ -150,7 +150,25 @@ def collect(root, n, api, ledger):
         return "ready"
     state = json.loads(receipt.read_text())
     job = api.batches.retrieve(state["batch_id"])
+    counts = job.request_counts
+    if counts and counts.total == c["count"]:
+        ledger.db.execute(
+            "INSERT INTO progress VALUES(?,?,?) ON CONFLICT(num) DO UPDATE SET complete=excluded.complete, failed=excluded.failed WHERE progress.complete!=excluded.complete OR progress.failed!=excluded.failed",
+            (n, counts.completed, counts.failed),
+        )
     if job.status not in batch.TERMINAL:
+        # A single slow row may hold a 240-row Batch open for tens of minutes.
+        # After a full quiet window, only those outstanding rows consume capacity.
+        if (
+            counts
+            and counts.total == c["count"]
+            and 0 <= counts.total - counts.completed - counts.failed <= 8
+        ):
+            small = spool / ("tail-" + job.id + ".json")
+            if not small.exists():
+                save(small, {"at": time.time()})
+            elif time.time() - small.stat().st_mtime >= 65:
+                return "tail"
         return job.status
     if job.status == "failed" and not job.in_progress_at and not job.output_file_id:
         save(spool / ("failed-" + job.id + ".json"), job.model_dump(mode="json"))
@@ -298,16 +316,17 @@ def pace(root, ledger, active, window):
         save(begin, {"first": n})
     since = json.loads(begin.read_text())["first"]
     recent = ledger.db.execute(
-        "SELECT valid,total FROM jobs WHERE num>=? AND settled IS NOT NULL ORDER BY num DESC LIMIT 12",
+        "SELECT complete,failed FROM progress WHERE num>=? AND complete+failed>0 ORDER BY num DESC LIMIT 12",
         (since,),
     ).fetchall()
-    strict = len(recent) < 3 or sum(v for v, _ in recent) < 0.985 * sum(
-        t for _, t in recent
-    )
+    good, bad = sum(x[0] for x in recent), sum(x[1] for x in recent)
+    strict = bad > max(3, 0.015 * (good + bad))
     available = (
         min(3, active) - ledger.recently_finished(window)
         if strict
-        else min(active, 6 if len(recent) < 9 else 10)
+        else min(
+            active, 6 if good < 120 else 12 if good < 720 else 24 if good < 2000 else 40
+        )
     )
     # Leave clearance below 1,000 requests/minute. Batch execution times vary,
     # so go back to the conservative slot limit if the recent acceptance rate drops.
@@ -399,6 +418,11 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
             running = sum(
                 x not in ("ready", "capacity_rejected", "settled") for x in states
             )
+            tails = states.count("tail")
+            # Leave room for up to eight requests on each tail even if they all
+            # finish at once. Independent cap bounds the number of open provider files.
+            tail_credit = tails - (tails * 8 + 239) // 240
+            running -= tail_credit
             available, quota = pace(root, ledger, active, rate_window)
             if "capacity_rejected" in states:
                 active = min(active, max(1, running))
@@ -439,8 +463,9 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 if stopped
                 else min(
                     job_limit,
-                    next_n + min(available, active) - len(pending),
+                    next_n + min(available, active) - len(pending) + tail_credit,
                     next_n + quota - len(before),
+                    next_n + active + 12 - len(pending),
                 )
             )
             for n in range(next_n, stop_n):
