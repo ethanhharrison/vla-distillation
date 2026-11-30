@@ -18,6 +18,9 @@ from .example import HEIGHT, WIDTH, REVISION, patch_layout
 NUMERICS = {
     "native": dict(attention="flash", float32_gate_logits=False),
     "router-f32": dict(attention="flash", float32_gate_logits=True),
+    "router-f32-highest": dict(
+        attention="flash", float32_gate_logits=True, matmul_precision="highest"
+    ),
     "dot-diagnostic": dict(attention="dot_product", float32_gate_logits=False),
 }
 
@@ -26,6 +29,7 @@ def math_signature(config):
     return dict(
         attention=str(config.attention),
         float32_router=bool(config.float32_gate_logits),
+        matmul_precision=str(config.matmul_precision),
         gdn="tokamax" if config.use_tokamax_gdn else "jax",
     )
 
@@ -406,6 +410,7 @@ def main():
         signature = dict(
             attention=profile["attention"],
             float32_router=profile["float32_gate_logits"],
+            matmul_precision=profile.get("matmul_precision", "default"),
             gdn=a.gdn_kernel,
         )
         if not a.gold or a.numerics == "dot-diagnostic":

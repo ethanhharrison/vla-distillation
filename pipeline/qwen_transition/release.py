@@ -129,7 +129,7 @@ if __name__ == "__main__":
     p.add_argument("--gdn-kernel", choices=("jax", "tokamax"), default="jax")
     p.add_argument(
         "--numerics",
-        choices=("native", "router-f32", "dot-diagnostic"),
+        choices=("native", "router-f32", "router-f32-highest", "dot-diagnostic"),
         default="router-f32",
     )
     p.add_argument("--trace", action="store_true")
