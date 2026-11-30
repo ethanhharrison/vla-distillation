@@ -13,7 +13,15 @@ from pipeline.transition_labels.budget import (
     upper,
 )
 from pipeline.transition_labels.data import SOURCES
+from pipeline.transition_labels.common import digest, save
 from pipeline.transition_labels.flex import failure
+from pipeline.transition_labels.pair_review import (
+    CRITERIA,
+    PROTOCOL,
+    casebook,
+    judgments,
+    label_html,
+)
 from pipeline.transition_labels.pair_study import NAME, decode, select
 from pipeline.transition_labels.pair_wire import assess
 from pipeline.transition_labels.request import FIELDS
@@ -98,10 +106,48 @@ class PairedTest(unittest.TestCase):
         pairs = select(cases)
         self.assertEqual(pairs, select(list(reversed(cases))))
         self.assertEqual(len({r["id"] for a in pairs for r in a}), 48)
+        for pair in pairs:
+            for r in pair:
+                r["identity"] = r["provenance"]["identity"]
+        book = casebook(pairs)
+        self.assertEqual(len(set(i["code"] for i in book)), 48)
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            save(root / "cases.json", pairs)
+            save(
+                root / "review/protocol.json",
+                dict(
+                    protocol=PROTOCOL,
+                    criteria=CRITERIA,
+                    panel=[c["code"] for c in book[:24]],
+                    case_sha=digest(pairs),
+                ),
+            )
+            c = book[0]
+            sid = c["member"]["id"]
+            scores = [
+                dict(code=c["code"], X=[1, 2, False], Y=[2, 0, True], note="check")
+            ]
+            save(root / "review/judgments.json", scores)
+            labels = {arm: {sid: label("<script>")} for arm in c["xy"]}
+            self.assertEqual(
+                judgments(root, book, labels)[c["code"]][c["xy"][1]], [2, 0, True]
+            )
+            del labels["pair"][sid]
+            with self.assertRaises(ValueError):
+                judgments(root, book, labels)
+            self.assertNotIn("<script>", label_html(label("<script>")))
         for s in SOURCES:
             for pos in (0, 1):
                 self.assertEqual(sum(p[pos]["source"] == s for p in pairs), 8)
             for q in range(4):
+                self.assertEqual(
+                    sum(
+                        c["member"]["source"] == s and c["quartile"] == q
+                        for c in book[:24]
+                    ),
+                    2,
+                )
                 self.assertEqual(
                     sum(
                         r["source"] == s and r["provenance"]["retained_start"] == q
