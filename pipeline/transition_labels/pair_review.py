@@ -181,7 +181,30 @@ def report(root, result, dest):
         raise ValueError("Not the frozen pilot")
     labels = d["labels"]
     ratings = judgments(root, book, labels)
+    audit = read(root / "verified.json")
+    if audit["plan_sha"] != d["plan_sha"] or audit["nano"] != d["nano"]:
+        raise ValueError("Missing independent receipt reconciliation")
     arms = ("single", "pair")
+    stats = d["stats"]
+    receipt = audit["receipt_arms"]
+    speed = stats["pair"]["labels_per_attempt"] / stats["single"]["labels_per_attempt"]
+    if ratings:
+        diff = [
+            statistics.mean(v["pair"][j] - v["single"][j] for v in ratings.values())
+            for j in (0, 1)
+        ]
+        passed = (
+            speed >= 1.3
+            and min(diff) >= -0.25
+            and not any(v["pair"][2] for v in ratings.values())
+        )
+        conclusion = (
+            "The observed panel passed the criteria for a larger trial; it does not prove equivalence."
+            if passed
+            else "The observed panel did not meet the criteria for a larger trial."
+        )
+    else:
+        conclusion = "No complete matched visual assessment."
     result_rows = []
     for arm in arms:
         s = d["stats"][arm]
@@ -214,7 +237,7 @@ def report(root, result, dest):
             file = "media/" + hashlib.sha256(raw).hexdigest() + ".jpg"
             media[file] = raw
             figs.append(
-                f'<figure><img loading="lazy" src="{file}" alt="{slot}"><figcaption>{slot.replace("_", " ")}</figcaption></figure>'
+                f'<figure><a href="{file}"><img loading="lazy" src="{file}" alt="{slot}"></a><figcaption>{slot.replace("_", " ")}</figcaption></figure>'
             )
         v = ratings.get(k)
         notes = (
@@ -238,9 +261,11 @@ dt{font-weight:600}dd{margin:0 0 5px}table{border-collapse:collapse;white-space:
 .table{overflow:auto}.note{border-left:3px solid #26917c;padding-left:12px}summary{cursor:pointer;color:#076269;font-weight:600}
 @media(max-width:750px){main{padding:12px}.frames{grid-template-columns:repeat(2,minmax(0,1fr))}.columns{grid-template-columns:1fr}}"""
     html = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DROID paired teacher study</title><style>{css}</style><main><header>
-<h1>Does pairing two transitions change the annotation?</h1><p>48 held-out trajectories, 16 per source. Every row compares fresh Terra annotations of the identical four images. Rows with the same number shared one paired request. No pilot labels enter training.</p>
+<h1>Does pairing two transitions change the annotation?</h1><p><b>{speed:.2f}× as many valid labels per attempted request.</b> {h(conclusion)}</p>
+<p>48 distinct, previously archived validation trajectories, 16 per source and four per trajectory-time quartile within each source. Every comparison uses fresh Terra annotations of the identical four images, not the archived label as ground truth. Rows with the same number shared one paired request but came from different organizations and trajectories. No pilot labels enter training.</p>
 <div class="table"><table><thead><tr><th>Format</th><th>Valid labels</th><th>Wire attempts</th><th>Labels/attempt</th><th>Labels/worker-min</th><th>USD/1k valid</th><th>Scene / delta (0–2)</th><th>Borrowed / swapped</th></tr></thead><tbody>{"".join(result_rows)}</tbody></table></div>
-<p>Visual scores cover {len(ratings)} matched windows from a fixed panel of 24. Worker time includes service time of rejected calls; it excludes queueing and retry waits. Prices are for this small study, not an invoice or a production throughput guarantee.</p><p>{h(CRITERIA)}</p></header>
+<p>First-attempt success (requests): {receipt["single"]["first_valid_requests"]}/{receipt["single"]["first_requests"]} single, {receipt["pair"]["first_valid_requests"]}/{receipt["pair"]["first_requests"]} paired. Total pilot cost: ${d["nano"] / 1e9:.4f}, inside the campaign's $1,500 cap. Worker time includes the service time of rejected calls; it excludes queueing and retry waits. Unit costs and throughput are pilot measurements, not production guarantees.</p>
+<p>The blinded visual scores cover {len(ratings)} matched windows from a preselected panel of 24. A rare cross-scene error could still go undetected. {h(CRITERIA)}</p></header>
 <nav>{"".join(toc)}</nav>{"".join(articles)}</main></html>"""
     with zipfile.ZipFile(dest, "x", compression=zipfile.ZIP_DEFLATED) as z:
         z.writestr("index.html", html)
@@ -249,6 +274,8 @@ dt{font-weight:600}dd{margin:0 0 5px}table{border-collapse:collapse;white-space:
             json.dumps(
                 {
                     "stats": d["stats"],
+                    "first_attempt_and_billing_audit": receipt,
+                    "labels_per_attempt_ratio": speed,
                     "blind_ratings_revealed": ratings,
                     "pilot_only": True,
                 },
