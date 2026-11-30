@@ -30,6 +30,24 @@ def math_signature(config):
     )
 
 
+def forward_placement(devices, slices, expert, length, batch):
+    return dict(
+        devices=devices, slices=slices, expert=expert, seq_len=length, batch=batch
+    )
+
+
+def verify_forward_gate(g, signature, placement, reference_sha):
+    if not (
+        g.get("passed") is True
+        and g.get("hf_revision") == REVISION
+        and g.get("platform") == "tpu"
+        and g.get("math") == signature
+        and g.get("placement") == placement
+        and g.get("reference_sha256") == reference_sha
+    ):
+        raise ValueError("Missing, failed or mismatched numerical/placement reference")
+
+
 def splash_tiles(length):
     if length < 128 or length % 128:
         raise ValueError("Max sequence length must be a positive multiple of 128")
@@ -303,6 +321,14 @@ def compare(config, gold, report, batch=BATCH):
     idx = np.arange(len(labels))
     info = dict(
         hf_revision=REVISION,
+        reference_sha256=hashlib.sha256(gold.read_bytes()).hexdigest(),
+        placement=forward_placement(
+            jax.device_count(),
+            config.num_slices,
+            config.ici_expert_parallelism,
+            length,
+            batch,
+        ),
         platform=jax.devices()[0].platform,
         gdn_kernel="tokamax" if config.use_tokamax_gdn else "jax",
         kl=kl.tolist(),
@@ -382,15 +408,16 @@ def main():
             float32_router=profile["float32_gate_logits"],
             gdn=a.gdn_kernel,
         )
-        if (
-            not g["passed"]
-            or g["hf_revision"] != REVISION
-            or g["platform"] != "tpu"
-            or g["gdn_kernel"] != a.gdn_kernel
-            or g.get("math") != signature
-            or a.numerics == "dot-diagnostic"
-        ):
-            raise ValueError("Wrong or failed logit gate")
+        if not a.gold or a.numerics == "dot-diagnostic":
+            raise ValueError(
+                "Missing reference or diagnostic-only numerical configuration"
+            )
+        verify_forward_gate(
+            g,
+            signature,
+            forward_placement(a.devices, a.slices, a.expert, m["seq_len"], BATCH),
+            hashlib.sha256(a.gold.read_bytes()).hexdigest(),
+        )
         if a.mode == "train":
             check = json.loads(a.training_check.read_text())
             if (

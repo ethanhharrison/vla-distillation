@@ -13,6 +13,42 @@ from pipeline.qwen_transition.example import (
 
 
 class InputTests(unittest.TestCase):
+    def test_forward_gate_cannot_cross_layout_or_golden_inputs(self):
+        from pipeline.qwen_transition.example import REVISION
+        from pipeline.qwen_transition.train import (
+            forward_placement,
+            verify_forward_gate,
+        )
+
+        layout = forward_placement(128, 1, 4, 1024, 256)
+        math = dict(attention="flash", float32_router=True, gdn="jax")
+        g = dict(
+            passed=True,
+            platform="tpu",
+            hf_revision=REVISION,
+            math=math,
+            placement=layout,
+            reference_sha256="a" * 64,
+        )
+        verify_forward_gate(g, math, layout, "a" * 64)
+        for k, v in (
+            ("devices", 32),
+            ("expert", 8),
+            ("slices", 2),
+            ("seq_len", 1408),
+            ("batch", 128),
+        ):
+            with self.subTest(k=k), self.assertRaises(ValueError):
+                verify_forward_gate(g, math, {**layout, k: v}, "a" * 64)
+        for change in (
+            dict(passed=False),
+            dict(placement=None),
+            dict(reference_sha256="b" * 64),
+            dict(math={**math, "float32_router": False}),
+        ):
+            with self.assertRaises(ValueError):
+                verify_forward_gate({**g, **change}, math, layout, "a" * 64)
+
     def test_final_eval_cannot_replace_train_metrics(self):
         import json
         from pathlib import Path
