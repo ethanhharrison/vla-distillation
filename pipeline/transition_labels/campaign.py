@@ -22,6 +22,7 @@ from .common import digest, lines, save, save_lines
 from .corpus import build_pack, min_headroom, packs_path
 from .data import SLOTS
 from .metering import reconcile
+from . import prefix_cache
 from .request import Prompt, unpack
 
 
@@ -51,7 +52,11 @@ def encode(row):
 def ceiling(api, ledger, protocol, sizes, body):
     # The published image tokenization depends on geometry/detail, not pixels.
     # Schema, every text token and all eight fixed support images are held constant.
-    key = digest([protocol, sizes])
+    key = digest(
+        [protocol, sizes, "static-cache-v1"]
+        if "prompt_cache_options" in body
+        else [protocol, sizes]
+    )
     entry = ledger.db.execute(
         "SELECT ceiling FROM shapes WHERE protocol=?", (key,)
     ).fetchone()
@@ -77,6 +82,7 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None):
     mapping = []
     cost = 0
     sidset = set()
+    cache_mode = prefix_cache.mode(root, n)
     spool.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=spool, delete=False) as tmp:
         temporary = Path(tmp.name)
@@ -85,6 +91,11 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None):
                 meta, query, sizes = encode(row)
                 body = prompt.body_with_turn(meta["identity"], query, MODEL)
                 body["max_output_tokens"] = MAX_OUTPUT
+                static = cache_mode == "static" or (
+                    cache_mode == "trial" and len(mapping) % 10 == 0
+                )
+                if static:
+                    body = prefix_cache.static_hint(body)
                 bound = ceiling(api, ledger, protocol, sizes, body)
                 if remaining is not None and cost + upper(bound) > remaining:
                     break
@@ -97,7 +108,12 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None):
                 )
                 tmp.write((json.dumps(request, separators=(",", ":")) + "\n").encode())
                 mapping.append(
-                    dict(custom_id=rid, sample_id=row["id"], input_bound=bound)
+                    dict(
+                        custom_id=rid,
+                        sample_id=row["id"],
+                        input_bound=bound,
+                        cache_group="static" if static else "control",
+                    )
                 )
                 cost += upper(bound)
             if tmp.tell() > 190_000_000:
@@ -264,6 +280,7 @@ def collect(root, n, api, ledger):
             **result,
             batch_id=job.id,
             protocol=c["protocol"],
+            cache_group=mapping["dt1-" + r["id"]].get("cache_group", "control"),
         )
         annotations.append(label)
         joint.append(

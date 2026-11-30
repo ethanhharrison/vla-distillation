@@ -16,6 +16,62 @@ from pipeline.transition_labels.metering import unused
 
 
 class SpendingTest(unittest.TestCase):
+    def test_explicit_cache_changes_only_the_fixed_support_image_metadata(self):
+        import copy
+        from pipeline.transition_labels.prefix_cache import static_hint
+
+        turns = [
+            {"role": "user", "content": [{"type": "input_image", "file_id": "file-a"}]},
+            {"role": "assistant", "content": "answer A"},
+            {"role": "user", "content": [{"type": "input_image", "file_id": "file-b"}]},
+            {"role": "assistant", "content": "answer B"},
+            {"role": "user", "content": [{"type": "input_image", "image_url": "test"}]},
+        ]
+        raw = {"input": turns}
+        original = copy.deepcopy(raw)
+        marked = static_hint(raw)
+        self.assertEqual(marked.pop("prompt_cache_options"), {"mode": "explicit"})
+        self.assertEqual(
+            marked["input"][2]["content"][0].pop("prompt_cache_breakpoint"),
+            {"mode": "explicit"},
+        )
+        self.assertEqual(original, raw)
+        self.assertEqual(raw, marked)
+
+    def test_static_cache_rollout_requires_measured_savings_and_all_rows(self):
+        from pipeline.transition_labels.prefix_cache import compare
+
+        rows, labels = [], {}
+        for i in range(24):
+            static = i % 2 == 0
+            rows.append(
+                dict(
+                    sample_id=str(i),
+                    input_bound=3000,
+                    cache_group="static" if static else "control",
+                )
+            )
+            labels[str(i)] = {
+                "usage": dict(
+                    input_tokens=2946,
+                    output_tokens=203,
+                    input_tokens_details=dict(
+                        cached_tokens=1800 if static else 0,
+                        cache_write_tokens=0,
+                        cache_write_tokens_details={},
+                    ),
+                )
+            }
+        self.assertTrue(compare(rows, labels)["use_static"])
+        labels["0"]["usage"]["input_tokens"] -= 1
+        self.assertFalse(compare(rows, labels)["use_static"])
+        labels["0"]["usage"]["input_tokens"] += 1
+        for label in labels.values():
+            label["usage"]["input_tokens_details"]["cached_tokens"] = 0
+        self.assertFalse(compare(rows, labels)["use_static"])
+        del labels["1"]
+        self.assertFalse(compare(rows, labels)["use_static"])
+
     def test_long_running_jobs_do_not_saturate_the_status_endpoint(self):
         from unittest.mock import patch
         from pipeline.transition_labels.campaign import poll_snapshot

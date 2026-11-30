@@ -150,6 +150,11 @@ def main():
                 ),
             )
         )
+    for name in ("prefix-cache-trial", "prefix-cache-decision"):
+        path = root / (name + ".json")
+        marker = root / (name + "-archive.json")
+        if path.is_file() and not marker.exists():
+            save(marker, put(bucket, path, "inventory/" + path.name))
     print("Published and verified", len(todo), "new regional result packs", flush=True)
 
 
