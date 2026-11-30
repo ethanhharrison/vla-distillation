@@ -1,0 +1,28 @@
+{
+  "97511c3d9d4b76e06f2dc657": {
+    "current_scene": {
+      "shoulder": "A white articulated arm fills the dark foreground beside a bright window. A black cable arcs over the raised joint; the fingertips and work surface are obscured from this angle.",
+      "wrist": "Two separated dark fingertips hover over creased orange fabric resting on a darker upholstered surface. The fabric's near edge and the surface below are visible."
+    },
+    "delta": {
+      "gripper": "The arm bends lower and the fingertips approach the central fold of orange fabric, with a narrower gap between them.",
+      "scene_change": "The fabric remains at the surface. More of it fills the wrist image as the wrist approaches; there is no clear evidence of a lift.",
+      "terminal_gripper_state": "The tips are close to either side of a fold. Whether they securely grasp the fabric is not visible.",
+      "shoulder": "The large joint is lower against the window, while the furniture and window stay in place.",
+      "wrist": "The fabric occupies most of the view and the two fingertips are much nearer its crease than at the start."
+    }
+  },
+  "be66b8fee4668b9ade66e52c": {
+    "current_scene": {
+      "shoulder": "A white robot arm reaches down over a brown chair. Loops of white cord lie around its end effector on the seat. A second chair and a white rectangular object with a handle opening are to the right.",
+      "wrist": "White braided strands loop across the left side next to the dark gripper. The shiny brown chair surface and its raised edge fill the right side."
+    },
+    "delta": {
+      "gripper": "The gripper rises from near the seat and carries several strands of the white cord upward.",
+      "scene_change": "Some slack is pulled off the chair and hangs vertically; the lower loops still reach the seat. The chairs and the white rectangular object remain in place.",
+      "terminal_gripper_state": "The gripper holds the cord well above the brown chair, with long strands dangling below.",
+      "shoulder": "The robot's wrist is much higher in the frame with white cord extending down to the chair.",
+      "wrist": "The cord extends down the middle from the fingers. The seat looks farther away, and dark floor and a vent are now visible beyond it."
+    }
+  }
+}

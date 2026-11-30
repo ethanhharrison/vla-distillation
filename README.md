@@ -6,6 +6,11 @@ samples frames along the trajectory and prompts a Vision-Language Model (VLM) to
 propose natural-language instructions the robot could accomplish starting at each
 sampled step.
 
+For the two-view DROID labeling pipeline (current scene, then change after 30
+retained steps), see [transition labels](pipeline/transition_labels/README.md).
+It supports an offline data plan, a four-example model comparison, and the
+OpenAI Batch API. It never sends the original task instruction.
+
 ## Project layout
 
 ```

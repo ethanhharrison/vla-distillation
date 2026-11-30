@@ -1,0 +1,5 @@
+numpy>=1.26,<3
+Pillow>=10,<14
+google-crc32c>=1.5,<2
+google-cloud-storage>=3,<4
+openai>=3.60,<4
