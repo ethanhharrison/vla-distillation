@@ -152,3 +152,15 @@ On the CPU data host, `PYTHONPATH=. python tests/verify_transition_audit.py
 PILOT_ROOT` independently re-frames the six real serialized episodes as
 multi-record TFRecords and checks the endpoints and all 24 JPEG fingerprints
 against the campus pilot. No OpenAI or GCS calls are needed for either check.
+
+The hybrid campaign paces both uploads and **possible Batch execution**.
+Previously accepted asynchronous files can start together much later: their
+upload timestamps are not execution timestamps. Once any legacy backlog drains,
+the dispatcher prefers Flex when it delivers at least 150 valid responses/min,
+and then allows unused project headroom only when no Batch can still run.
+Otherwise one 240-row file at most is eligible. It must be settled for at least
+65 seconds before a replacement is submitted. An extra guard returns borrowed
+Flex headroom before allowing that file; normal Flex is capped at 680/min with
+Batch outstanding, versus a 920 joint ceiling under a 1,000/min provider
+limit. Existing paid files are collected, not canceled. The final partial
+Batch remains available to spend the remaining budget without overcommitting.

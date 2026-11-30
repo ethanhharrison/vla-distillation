@@ -16,7 +16,7 @@ from pathlib import Path
 from openai import NotFoundError, OpenAI
 from PIL import Image
 
-from . import batch
+from . import batch, batch_window
 from .budget import (
     CAP,
     JOINT_RPM,
@@ -628,25 +628,42 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
             running -= tail_credit
             available, quota = pace(root, ledger, active, rate_window)
             if (root / "flex").is_dir():
-                # When the asynchronous queue already contains hours of unstarted
-                # work, lend the unused share of the *same* rolling allowance.
                 cold = ledger.db.execute(
                     "SELECT count(*) FROM jobs j LEFT JOIN progress p USING(num) "
                     "WHERE j.settled IS NULL AND coalesce(p.complete,0)+coalesce(p.failed,0)=0 "
                     "AND j.num NOT IN (SELECT num FROM flex_routes)"
                 ).fetchone()[0]
-                save(
-                    root / "flex" / "batch-runway.json",
-                    dict(
-                        at=time.time(),
-                        cold=cold,
-                        lend=(
-                            cold >= 128
-                            and len(pending) >= 200
-                            and "capacity_rejected" not in states
+                beacon_path = root / "flex" / "batch-runway.json"
+                if rate_window:
+                    seen = (
+                        json.loads(beacon_path.read_text())
+                        if beacon_path.is_file()
+                        else {}
+                    )
+                    last = ledger.db.execute(
+                        "SELECT max(observed) FROM terminal_clock WHERE num NOT IN (SELECT num FROM flex_routes)"
+                    ).fetchone()[0]
+                    is_final = CAP - MARGIN - ledger.committed() < 2 * 240 * upper(5000)
+                    # Files with just one row outstanding still occupy the slot.
+                    # During migration existing paid files are observed, never canceled or duplicated.
+                    running += tail_credit
+                    tail_credit = 0
+                    decision = batch_window.decide(
+                        seen,
+                        time.time(),
+                        executing=running,
+                        already_funded=any(
+                            s in ("ready", "capacity_rejected") for s in states
                         ),
-                    ),
-                )
+                        last_settled=last,
+                        direct_recent=direct_recent,
+                        direct_accepted=direct_health.get("accepted"),
+                        finish_budget=is_final,
+                    )
+                    available = quota = int(decision["may_submit_one_batch"])
+                else:
+                    decision = dict(at=time.time(), lend=False)
+                save(beacon_path, {**decision, "cold": cold})
             if "capacity_rejected" in states:
                 active = min(active, max(1, running))
                 save(root / "observed_queue.json", dict(active=active, at=time.time()))
