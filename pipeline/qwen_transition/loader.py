@@ -136,8 +136,6 @@ class Batches:
         return {k: np.stack([r[k] for r in records]) for k in records[0]}
 
     def __next__(self):
-        import jax
-
         limit = 4 * self.order.half_steps if self.fold == "train" else self.n_eval
         if self.pos >= limit:
             raise StopIteration
@@ -152,6 +150,11 @@ class Batches:
             if self.pos < limit
             else None
         )
+        return self.distribute(arrays)
+
+    def distribute(self, arrays):
+        import jax
+
         mapping = {k: i for i, k in enumerate(self.lanes)}
 
         def device_array(a):

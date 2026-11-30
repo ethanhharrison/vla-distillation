@@ -20,7 +20,7 @@ class InputTests(unittest.TestCase):
             verify_forward_gate,
         )
 
-        layout = forward_placement(128, 1, 4, 1024, 256)
+        layout = forward_placement(128, 1, 4, 1024, 256, "minimal")
         math = dict(attention="flash", float32_router=True, gdn="jax")
         g = dict(
             passed=True,
@@ -29,6 +29,7 @@ class InputTests(unittest.TestCase):
             math=math,
             placement=layout,
             reference_sha256="a" * 64,
+            batch_protocol="two-lanes-in-real-minibatch-v1",
         )
         verify_forward_gate(g, math, layout, "a" * 64)
         for k, v in (
@@ -37,17 +38,55 @@ class InputTests(unittest.TestCase):
             ("slices", 2),
             ("seq_len", 1408),
             ("batch", 128),
+            ("remat", "full"),
         ):
             with self.subTest(k=k), self.assertRaises(ValueError):
                 verify_forward_gate(g, math, {**layout, k: v}, "a" * 64)
         for change in (
             dict(passed=False),
+            dict(batch_protocol="broadcast"),
             dict(placement=None),
             dict(reference_sha256="b" * 64),
             dict(math={**math, "float32_router": False}),
         ):
             with self.assertRaises(ValueError):
                 verify_forward_gate({**g, **change}, math, layout, "a" * 64)
+
+    def test_math_signature_uses_maxtext_enum_values(self):
+        from enum import Enum
+        from types import SimpleNamespace
+        from pipeline.qwen_transition.train import math_signature
+
+        class MatmulPrecision(str, Enum):
+            HIGHEST = "highest"
+
+        sig = math_signature(
+            SimpleNamespace(
+                attention="flash",
+                float32_gate_logits=True,
+                use_tokamax_gdn=False,
+                matmul_precision=MatmulPrecision.HIGHEST,
+            )
+        )
+        self.assertEqual(sig["matmul_precision"], "highest")
+
+    def test_reference_replaces_only_its_two_global_lanes(self):
+        from types import SimpleNamespace
+        from pipeline.qwen_transition.train import mix_reference
+
+        keys = ("inputs", "inputs_position", "inputs_segmentation", "images")
+        ref = {k: np.arange(3) + 1000 + i for i, k in enumerate(keys)}
+        for local in ([0, 1], [127, 128], [254, 255]):
+            rows = {k: np.tile(np.asarray(local)[:, None], (1, 3)) for k in keys}
+            loader = SimpleNamespace(
+                lanes=local, host_batch=lambda _: rows, distribute=lambda x: x
+            )
+            result = mix_reference(loader, ref)
+            for n, lane in enumerate(local):
+                for k in keys:
+                    np.testing.assert_array_equal(
+                        result[k][n], ref[k] if lane in (0, 255) else np.full(3, lane)
+                    )
 
     def test_final_eval_cannot_replace_train_metrics(self):
         import json

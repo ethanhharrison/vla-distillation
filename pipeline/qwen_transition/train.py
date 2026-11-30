@@ -29,14 +29,21 @@ def math_signature(config):
     return dict(
         attention=str(config.attention),
         float32_router=bool(config.float32_gate_logits),
-        matmul_precision=str(config.matmul_precision),
+        matmul_precision=getattr(
+            config.matmul_precision, "value", config.matmul_precision
+        ),
         gdn="tokamax" if config.use_tokamax_gdn else "jax",
     )
 
 
-def forward_placement(devices, slices, expert, length, batch):
+def forward_placement(devices, slices, expert, length, batch, remat):
     return dict(
-        devices=devices, slices=slices, expert=expert, seq_len=length, batch=batch
+        devices=devices,
+        slices=slices,
+        expert=expert,
+        seq_len=length,
+        batch=batch,
+        remat=remat,
     )
 
 
@@ -45,6 +52,7 @@ def verify_forward_gate(g, signature, placement, reference_sha):
         g.get("passed") is True
         and g.get("hf_revision") == REVISION
         and g.get("platform") == "tpu"
+        and g.get("batch_protocol") == "two-lanes-in-real-minibatch-v1"
         and g.get("math") == signature
         and g.get("placement") == placement
         and g.get("reference_sha256") == reference_sha
@@ -263,7 +271,21 @@ def integrate(manifest, tok, cache, qualification=None):
     checkpointing.maybe_save_checkpoint = milestones
 
 
-def compare(config, gold, report, batch=BATCH):
+def mix_reference(loader, reference):
+    # Fill two distant global lanes. Other workers retain their real examples.
+    arrays = loader.host_batch(0)
+    keys = ("inputs", "inputs_position", "inputs_segmentation", "images")
+    for lane in (0, BATCH - 1):
+        if lane in loader.lanes:
+            i = loader.lanes.index(lane)
+            for k in keys:
+                if arrays[k].shape[1:] != reference[k].shape:
+                    raise ValueError("Reference shape differs from the real batch")
+                arrays[k][i] = reference[k]
+    return loader.distribute({k: arrays[k] for k in keys})
+
+
+def compare(config, gold, report, batch=BATCH, data=None):
     import jax
     import jax.numpy as jnp
     from flax import nnx
@@ -277,10 +299,46 @@ def compare(config, gold, report, batch=BATCH):
     z = np.load(gold)
     length = config.max_target_length
 
-    def resize(x):
+    def resize(x, fill=0):
         if len(x) > length:
             raise ValueError("Reference longer than qualification context")
-        return np.pad(x, [(0, length - len(x))] + [(0, 0)] * (x.ndim - 1))
+        return np.pad(
+            x, [(0, length - len(x))] + [(0, 0)] * (x.ndim - 1), constant_values=fill
+        )
+
+    keys = ("inputs", "inputs_position", "inputs_segmentation", "images")
+    ref_input = dict(
+        inputs=resize(z["inputs"], data[1].pad_token_id if data is not None else 0),
+        inputs_position=resize(z["inputs_position"]),
+        inputs_segmentation=resize(z["inputs_segmentation"]),
+        images=z["rgb"],
+    )
+    if data is None:
+        if batch != 1:
+            raise ValueError("Multi-example parity requires the actual input loader")
+        inputs = {k: v[None] for k, v in ref_input.items()}
+        lanes = [0]
+    else:
+        from maxtext.utils import sharding
+        from .loader import Batches
+
+        manifest, tokenizer, cache = data
+        files, count = [], 0
+        for f in manifest["files"]["train"]:
+            files.append(f)
+            count += f["n"]
+            if count >= 2 * BATCH:
+                break
+        if batch != BATCH or count < 2 * BATCH:
+            raise ValueError("Need a real, non-padded training minibatch for parity")
+        spec = sharding.get_input_data_sharding(config, mesh)
+        loader = Batches(
+            {"files": {"train": files}}, tokenizer, cache, mesh, spec, "train", length
+        )
+        inputs = mix_reference(loader, ref_input)
+        loader.pool.shutdown()
+        loader.prefetch.shutdown()
+        lanes = [0, BATCH - 1]
 
     from functools import partial
 
@@ -290,11 +348,6 @@ def compare(config, gold, report, batch=BATCH):
     )
     def step(st, ids, pos, seg, rgb):
         with mesh, partitioning.axis_rules(config.logical_axis_rules):
-            # One unique example. Repeat across data shards so parity exercises
-            # the production FSDP/expert mesh without a non-divisible B=1 axis.
-            ids, pos, seg, rgb = [
-                jnp.broadcast_to(x, (batch, *x.shape[1:])) for x in (ids, pos, seg, rgb)
-            ]
             logits = nnx.merge(graph, st)(
                 decoder_input_tokens=ids,
                 decoder_positions=pos,
@@ -302,25 +355,17 @@ def compare(config, gold, report, batch=BATCH):
                 encoder_images=rgb,
                 enable_dropout=False,
             )
-            return logits[0, z["positions"]].astype(jnp.float32)
-
-    # Replicate a single example for parity, leaving weights distributed.
-    with mesh, partitioning.axis_rules(config.logical_axis_rules):
-        got = np.asarray(
-            step(
-                state,
-                *(
-                    resize(z[k])[None]
-                    for k in ("inputs", "inputs_position", "inputs_segmentation")
-                ),
-                z["rgb"][None],
+            return logits[jnp.asarray(lanes)[:, None], z["positions"][None, :]].astype(
+                jnp.float32
             )
-        )
+
+    with mesh, partitioning.axis_rules(config.logical_axis_rules):
+        got = np.asarray(step(state, *(inputs[k] for k in keys)))
     ref = z["logits"].astype(np.float64)
     g = log_softmax(got.astype(np.float64), axis=-1)
     r = log_softmax(ref, axis=-1)
     kl = np.sum(np.exp(r) * (r - g), axis=-1)
-    tops = np.argmax(got, axis=1) == np.argmax(ref, axis=1)
+    tops = np.argmax(got, axis=-1) == np.argmax(ref, axis=-1)
     labels = z["targets"][z["positions"]]
     idx = np.arange(len(labels))
     info = dict(
@@ -332,15 +377,22 @@ def compare(config, gold, report, batch=BATCH):
             config.ici_expert_parallelism,
             length,
             batch,
+            config.remat_policy,
         ),
         platform=jax.devices()[0].platform,
         gdn_kernel="tokamax" if config.use_tokamax_gdn else "jax",
-        kl=kl.tolist(),
-        top1=tops.tolist(),
+        batch_protocol="two-lanes-in-real-minibatch-v1"
+        if data is not None
+        else "single-cpu",
+        reference_lanes=lanes,
+        kl=kl[0].tolist(),
+        kl_per_lane=kl.tolist(),
+        top1=tops[0].tolist(),
+        top1_per_lane=tops.tolist(),
         reference_token_nll=(-r[idx, labels]).tolist(),
-        target_token_nll=(-g[idx, labels]).tolist(),
+        target_token_nll=(-g[:, idx, labels]).tolist(),
         math=math_signature(config),
-        passed=bool(np.isfinite(kl).all() and max(kl) < 0.025),
+        passed=bool(np.isfinite(kl).all() and kl.max() < 0.025),
     )
     if jax.process_index() == 0:
         report.write_text(json.dumps(info, indent=2) + "\n")
@@ -420,7 +472,9 @@ def main():
         verify_forward_gate(
             g,
             signature,
-            forward_placement(a.devices, a.slices, a.expert, m["seq_len"], BATCH),
+            forward_placement(
+                a.devices, a.slices, a.expert, m["seq_len"], BATCH, a.remat
+            ),
             hashlib.sha256(a.gold.read_bytes()).hexdigest(),
         )
         if a.mode == "train":
@@ -488,7 +542,7 @@ def main():
             "Observed topology or effective global batch differs from the approved placement"
         )
     if a.mode == "gold":
-        compare(config, a.gold, a.gate)
+        compare(config, a.gold, a.gate, data=(m, tok, a.cache))
         return
     train.get_train_func(config, recorder, argv)()
 
