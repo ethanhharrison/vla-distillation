@@ -13,6 +13,48 @@ from pipeline.qwen_transition.example import (
 
 
 class InputTests(unittest.TestCase):
+    def test_reference_probes_include_real_tokens_on_both_sides_of_boundary(self):
+        from pipeline.qwen_transition.reference import score_positions
+
+        self.assertEqual(
+            score_positions(679, 1033, [1024, 1023, 1024]), [678, 684, 1023, 1024, 1032]
+        )
+        for pos in (677, 1033):
+            with self.subTest(pos=pos), self.assertRaises(ValueError):
+                score_positions(679, 1033, [pos])
+
+    def test_reference_shard_requires_exact_bytes_and_unique_row(self):
+        import hashlib
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from pipeline.qwen_transition.reference import archive_example
+        from pipeline.transition_labels.data import SLOTS
+        from pipeline.transition_labels.request import FIELDS
+
+        label = {s: {k: k for k in keys} for s, keys in FIELDS.items()}
+        views = {s: s.encode() for s in SLOTS}
+        row = {"id": "wanted", "answer": json.dumps(label), **views}
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "train.parquet"
+            pq.write_table(pa.Table.from_pylist([{**row, "id": "other"}, row]), path)
+            h = hashlib.sha256(path.read_bytes()).hexdigest()
+            sid, answer, images = archive_example(path, h, "wanted")
+            self.assertEqual(
+                (sid, json.loads(answer), images), ("wanted", label, views)
+            )
+            for sha, sid in ((h, "unknown"), ("0" * 64, "wanted")):
+                with self.subTest(sha=sha, sid=sid), self.assertRaises(ValueError):
+                    archive_example(path, sha, sid)
+            pq.write_table(pa.Table.from_pylist([row, row]), path)
+            with self.assertRaises(ValueError):
+                archive_example(
+                    path, hashlib.sha256(path.read_bytes()).hexdigest(), "wanted"
+                )
+
     def test_forward_gate_cannot_cross_layout_or_golden_inputs(self):
         from pipeline.qwen_transition.example import REVISION
         from pipeline.qwen_transition.train import (

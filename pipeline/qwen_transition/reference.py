@@ -1,6 +1,7 @@
-"""Independent HF processor and optional BF16 output-logit golden, on a real pilot item."""
+"""Independent HF processor and BF16 logit references on real four-view examples."""
 
 import argparse
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -11,6 +12,45 @@ from PIL import Image
 from pipeline.transition_labels.common import lines
 from pipeline.transition_labels.data import SLOTS
 from .example import HEIGHT, WIDTH, Tokens, canonical, messages, patch_layout, pixels
+
+
+def archive_example(shard, sha256, sample_id):
+    import pyarrow.parquet as pq
+
+    with shard.open("rb") as file:
+        if hashlib.file_digest(file, "sha256").hexdigest() != sha256:
+            raise ValueError("Parquet bytes do not match the pinned archive")
+    rows = pq.read_table(
+        shard, columns=["id", "answer", *SLOTS], filters=[("id", "=", sample_id)]
+    ).to_pylist()
+    if len(rows) != 1:
+        raise ValueError("Expected exactly one matching archived example")
+    row = rows[0]
+    return sample_id, canonical(row["answer"]), {s: row[s] for s in SLOTS}
+
+
+def pilot_example(pilot, index):
+    queries = list(lines(pilot / "query" / "samples.jsonl"))
+    if not 0 <= index < len(queries):
+        raise ValueError("No such frozen pilot example")
+    query = queries[index]
+    result = next(
+        r
+        for f in (pilot / "results").glob("tr*.json")
+        if (r := json.loads(f.read_text()))["id"] == query["id"]
+        and r["model"] == "gpt-6.1-terra"
+    )
+    jpeg = {
+        s: (pilot / "query" / query["images"][s]["path"]).read_bytes() for s in SLOTS
+    }
+    return query["id"], canonical(result["label"]), jpeg
+
+
+def score_positions(prefix_length, used, extra=()):
+    indices = sorted({prefix_length - 1, prefix_length + 5, used - 1, *extra})
+    if any(i < prefix_length - 1 or i >= used for i in indices):
+        raise ValueError("A logit probe would score a prompt or padding position")
+    return indices
 
 
 def main():
@@ -24,32 +64,35 @@ def main():
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--hf", type=Path, required=True)
-    p.add_argument("--pilot", type=Path, required=True)
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--pilot", type=Path)
+    src.add_argument("--archive-shard", type=Path)
+    p.add_argument("--archive-sha256")
+    p.add_argument("--sample-id")
+    p.add_argument("--also-score", type=int, action="append", default=[])
     p.add_argument("--out", type=Path, required=True)
     p.add_argument(
         "--query-index",
         type=int,
-        default=0,
+        default=None,
         help="Index into the frozen, held-out pilot examples",
     )
     p.add_argument("--logits", action="store_true")
     a = p.parse_args()
+    if a.archive_shard is not None:
+        if not (a.archive_sha256 and a.sample_id) or a.query_index is not None:
+            p.error(
+                "Archived examples require --archive-sha256 and --sample-id, not --query-index"
+            )
+        sample_id, answer, jpeg = archive_example(
+            a.archive_shard, a.archive_sha256, a.sample_id
+        )
+    else:
+        if a.archive_sha256 or a.sample_id:
+            p.error("Archive identity options do not apply to a pilot")
+        sample_id, answer, jpeg = pilot_example(a.pilot, a.query_index or 0)
     proc = AutoProcessor.from_pretrained(a.hf, local_files_only=True)
     tokens = Tokens(proc.tokenizer)
-    queries = list(lines(a.pilot / "query" / "samples.jsonl"))
-    if not 0 <= a.query_index < len(queries):
-        raise ValueError("No such frozen pilot example")
-    query = queries[a.query_index]
-    result = next(
-        r
-        for f in (a.pilot / "results").glob("tr*.json")
-        if (r := json.loads(f.read_text()))["id"] == query["id"]
-        and r["model"] == "gpt-6.1-terra"
-    )
-    answer = canonical(result["label"])
-    jpeg = {
-        s: (a.pilot / "query" / query["images"][s]["path"]).read_bytes() for s in SLOTS
-    }
     views = [Image.open(io.BytesIO(jpeg[s])).convert("RGB") for s in SLOTS]
     text = proc.tokenizer.apply_chat_template(
         messages() + [{"role": "assistant", "content": answer}],
@@ -61,6 +104,7 @@ def main():
     args = proc(text=[text[:-1]], images=views, return_tensors="pt")
     tgt = tokens.target_ids(answer)
     n = len(tokens.prefix) + len(tgt) - 1
+    indices = torch.tensor(score_positions(len(tokens.prefix), n, a.also_score))
     example = tokens.make(tgt, n)
     ids = args["input_ids"]
     np.testing.assert_array_equal(ids[0, :-1], example["inputs"])
@@ -86,7 +130,7 @@ def main():
         "target",
         len(tgt),
         "id",
-        query["id"],
+        sample_id,
         flush=True,
     )
     if not a.logits:
@@ -95,7 +139,6 @@ def main():
     model = Qwen3_5MoeForConditionalGeneration.from_pretrained(
         a.hf, dtype=torch.bfloat16, local_files_only=True, attn_implementation="sdpa"
     ).eval()
-    indices = torch.tensor([len(tokens.prefix) - 1, len(tokens.prefix) + 5, n - 1])
     with torch.inference_mode():
         logits = (
             model(**args, logits_to_keep=indices, use_cache=False)
@@ -108,7 +151,8 @@ def main():
         a.out, positions=indices.numpy(), logits=logits, rgb=pixels(jpeg), **example
     )
     print(
-        "Saved full-vocabulary HF reference at three response positions:",
+        "Saved full-vocabulary HF reference at response positions",
+        indices.tolist(),
         a.out,
         flush=True,
     )
