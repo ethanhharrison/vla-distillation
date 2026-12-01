@@ -13,6 +13,29 @@ from pipeline.qwen_transition.example import (
 
 
 class InputTests(unittest.TestCase):
+    def test_layer_trace_positions_and_in_order_residuals(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from pipeline.qwen_transition.layer_probe import Trace, positions
+
+        ids = np.tile(np.r_[np.zeros(3, int), np.full(TOKENS_PER_IMAGE, 7)], 4)
+        chosen = positions(ids, [5, 500])
+        self.assertIn(3, chosen)
+        self.assertIn(len(ids) - 1, chosen)
+        with self.assertRaises(ValueError):
+            positions(ids[:-1], [5])
+        with TemporaryDirectory() as tmp:
+            t = Trace(Path(tmp) / "trace.npz", [3, 5])
+            for i in range(40):
+                t.capture(np.full((2, 2048), i), np.full((2, 2048), i + 1))
+            t.save()
+            with np.load(t.path) as z:
+                np.testing.assert_array_equal(z["positions"], [3, 5])
+                self.assertEqual(z["after"][-1, 0, 0], 40)
+            t.rows[0], t.rows[1] = t.rows[1], t.rows[0]
+            with self.assertRaises(AssertionError):
+                t.save()
+
     def test_hf_padding_control_excludes_eos_and_preserves_views(self):
         try:
             import torch

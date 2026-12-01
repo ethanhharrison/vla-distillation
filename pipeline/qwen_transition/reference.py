@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import io
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -89,6 +90,11 @@ def main():
     p.add_argument("--sample-id")
     p.add_argument("--also-score", type=int, action="append", default=[])
     p.add_argument(
+        "--layer-trace",
+        type=Path,
+        help="Optional CPU diagnostic, saves sampled residual activations",
+    )
+    p.add_argument(
         "--forward-pad-to",
         type=int,
         help="Diagnostic HF forward on the exact padded student input",
@@ -101,6 +107,11 @@ def main():
         help="Index into the frozen, held-out pilot examples",
     )
     p.add_argument("--logits", action="store_true")
+    p.add_argument(
+        "--full-precision",
+        action="store_true",
+        help="Diagnostic FP32 forward of the same original weights; not a BF16 qualification reference",
+    )
     a = p.parse_args()
     if a.archive_shard is not None:
         if not (a.archive_sha256 and a.sample_id) or a.query_index is not None:
@@ -163,10 +174,22 @@ def main():
             args, n, a.forward_pad_to, proc.tokenizer.pad_token_id
         )
     torch.set_num_threads(12)
+    if a.full_precision:
+        torch.set_float32_matmul_precision("highest")
     model = Qwen3_5MoeForConditionalGeneration.from_pretrained(
-        a.hf, dtype=torch.bfloat16, local_files_only=True, attn_implementation="sdpa"
+        a.hf,
+        dtype=torch.float32 if a.full_precision else torch.bfloat16,
+        local_files_only=True,
+        attn_implementation="sdpa",
     ).eval()
-    with torch.inference_mode():
+    trace = nullcontext()
+    if a.layer_trace:
+        from .layer_probe import Trace, hf_layers, positions
+
+        trace = hf_layers(
+            model, Trace(a.layer_trace, positions(example["inputs"], indices.numpy()))
+        )
+    with torch.inference_mode(), trace:
         logits = (
             model(**args, logits_to_keep=indices, use_cache=False)
             .logits[0]
@@ -175,6 +198,8 @@ def main():
         )
     a.out.parent.mkdir(parents=True, exist_ok=True)
     extra = {} if a.forward_pad_to is None else {"hf_padded_length": a.forward_pad_to}
+    if a.full_precision:
+        extra["hf_compute_dtype"] = "float32"
     np.savez_compressed(
         a.out,
         positions=indices.numpy(),
