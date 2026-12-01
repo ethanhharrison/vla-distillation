@@ -60,6 +60,26 @@ def verify_forward_gate(g, signature, placement, reference_sha):
         raise ValueError("Missing, failed or mismatched numerical/placement reference")
 
 
+def verify_final_training_check(check, signature, placement, tiles, manifest_sha):
+    expected = dict(
+        **placement,
+        hf_revision=REVISION,
+        math=signature,
+        gdn_kernel=signature["gdn"],
+        tiles=tiles,
+        manifest_sha256=manifest_sha,
+    )
+    if (
+        check.get("passed") is not True
+        or check.get("qualification_only") is not False
+        or check.get("step", 0) < 10
+        or any(check.get(k) != v for k, v in expected.items())
+    ):
+        raise ValueError(
+            "Require ten real updates on this frozen manifest and placement"
+        )
+
+
 def splash_tiles(length):
     if length < 128 or length % 128:
         raise ValueError("Max sequence length must be a positive multiple of 128")
@@ -116,7 +136,7 @@ def vision_interface():
     VisionEncoder.__call__ = four
 
 
-def integrate(manifest, tok, cache, qualification=None):
+def integrate(manifest, tok, cache, qualification=None, *, manifest_sha=None):
     import jax
     import jax.numpy as jnp
     from maxtext.common import checkpointing, metric_logger
@@ -125,6 +145,9 @@ def integrate(manifest, tok, cache, qualification=None):
     from maxtext.trainers.pre_train import train
     from .loader import Batches
     from .metrics_io import split_eval_upload
+
+    if qualification and (not manifest_sha or len(manifest_sha) != 64):
+        raise ValueError("Qualification must identify the verified manifest bytes")
 
     metric_logger.MetricLogger.write_metrics_for_gcs = split_eval_upload(
         metric_logger.MetricLogger.write_metrics_for_gcs,
@@ -234,6 +257,9 @@ def integrate(manifest, tok, cache, qualification=None):
             info = dict(
                 passed=passed,
                 hf_revision=REVISION,
+                manifest_sha256=manifest_sha,
+                qualification_only=manifest["qualification_only"],
+                batch=config.global_batch_size_to_train_on,
                 devices=jax.device_count(),
                 slices=config.num_slices,
                 expert=config.ici_expert_parallelism,
@@ -522,34 +548,15 @@ def main():
         )
         if a.mode == "train":
             check = json.loads(a.training_check.read_text())
-            if (
-                not check["passed"]
-                or check.get("math") != signature
-                or [
-                    check[k]
-                    for k in (
-                        "hf_revision",
-                        "devices",
-                        "slices",
-                        "expert",
-                        "tiles",
-                        "seq_len",
-                        "remat",
-                        "gdn_kernel",
-                    )
-                ]
-                != [
-                    REVISION,
-                    a.devices,
-                    a.slices,
-                    a.expert,
-                    a.tiles,
-                    m["seq_len"],
-                    a.remat,
-                    a.gdn_kernel,
-                ]
-            ):
-                raise ValueError("No prior successful training check on this placement")
+            verify_final_training_check(
+                check,
+                signature,
+                forward_placement(
+                    a.devices, a.slices, a.expert, m["seq_len"], BATCH, a.remat
+                ),
+                a.tiles,
+                a.manifest_sha256,
+            )
     if a.mode == "qualify" and m["windows"] < 2048:
         raise ValueError("Need >=2,048 real samples for throughput qualification")
     from maxtext.trainers.pre_train import train
@@ -558,7 +565,13 @@ def main():
     root = pin_root()
     vision_interface()
     tok = AutoTokenizer.from_pretrained(a.tokenizer, local_files_only=True)
-    integrate(m, tok, a.cache, a.training_check if a.mode == "qualify" else None)
+    integrate(
+        m,
+        tok,
+        a.cache,
+        a.training_check if a.mode == "qualify" else None,
+        manifest_sha=a.manifest_sha256,
+    )
     steps = m["steps"] if a.mode == "train" else min(a.steps, m["steps"])
     if (
         BATCH % a.devices != 0

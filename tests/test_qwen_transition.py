@@ -70,6 +70,48 @@ class InputTests(unittest.TestCase):
         )
         self.assertEqual(sig["matmul_precision"], "highest")
 
+    def test_final_training_cannot_reuse_same_shape_different_data_or_smoke(self):
+        from pipeline.qwen_transition.example import REVISION
+        from pipeline.qwen_transition.train import (
+            forward_placement,
+            verify_final_training_check,
+        )
+
+        shape = forward_placement(128, 1, 8, 1024, 256, "minimal")
+        sig = dict(gdn="jax", float32_router=True)
+        sha = "d" * 64
+        gate = dict(
+            **shape,
+            passed=True,
+            hf_revision=REVISION,
+            math=sig,
+            gdn_kernel="jax",
+            tiles=2,
+            step=10,
+            manifest_sha256=sha,
+            qualification_only=False,
+        )
+        verify_final_training_check(gate, sig, shape, 2, sha)
+        for change in (
+            {"manifest_sha256": "c" * 64},
+            {"qualification_only": True},
+            {"batch": 128},
+            {"step": 9},
+            {"tiles": 1},
+            {"math": {}},
+            {"passed": False},
+            {"devices": 32},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_final_training_check({**gate, **change}, sig, shape, 2, sha)
+        old = {
+            k: v
+            for k, v in gate.items()
+            if k not in ("manifest_sha256", "qualification_only", "batch")
+        }
+        with self.assertRaises(ValueError):
+            verify_final_training_check(old, sig, shape, 2, sha)
+
     def test_reference_replaces_only_its_two_global_lanes(self):
         from types import SimpleNamespace
         from pipeline.qwen_transition.train import mix_reference
