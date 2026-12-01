@@ -9,7 +9,8 @@ from pathlib import Path
 
 import numpy as np
 
-from pipeline.transition_labels.budget import CAP, MARGIN, Ledger, upper
+from pipeline.transition_labels.budget import Ledger
+from pipeline.transition_labels.funding import budget_exhausted
 from pipeline.transition_labels.common import digest, lines, save
 from .example import REVISION, Tokens, canonical
 
@@ -64,7 +65,7 @@ def freeze(root, tok_path, qualify=False):
     active, total = ledger.db.execute(
         "SELECT count(*)-count(settled),coalesce(sum(valid),0) FROM jobs"
     ).fetchone()
-    if not qualify and (active or CAP - MARGIN - ledger.committed() > upper(4000)):
+    if not qualify and (active or not budget_exhausted(root, ledger)):
         raise ValueError(
             "Production manifest cannot be frozen before the campaign is finished"
         )

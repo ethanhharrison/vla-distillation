@@ -114,6 +114,8 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None, route="batch
                 bound = ceiling(api, ledger, protocol, sizes, body)
                 row_max = upper(bound) * (2 if route == "flex" else 1)
                 if remaining is not None and cost + row_max > remaining:
+                    if not mapping and route == "flex":
+                        raise funding.UnfundableDirectRow(row["id"], bound)
                     break
                 if row["id"] in sidset:
                     raise ValueError("Duplicate sample in pack")
@@ -641,7 +643,8 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                     last = ledger.db.execute(
                         "SELECT max(observed) FROM terminal_clock WHERE num NOT IN (SELECT num FROM flex_routes)"
                     ).fetchone()[0]
-                    is_final = CAP - MARGIN - ledger.committed() < 2 * 240 * upper(5000)
+                    room = CAP - MARGIN - ledger.committed()
+                    is_final = room < 2 * 240 * upper(5000)
                     # Files with just one row outstanding still occupy the slot.
                     # During migration existing paid files are observed, never canceled or duplicated.
                     running += tail_credit
@@ -656,7 +659,8 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                         last_settled=last,
                         direct_recent=direct_recent,
                         direct_accepted=direct_health.get("accepted"),
-                        finish_budget=is_final,
+                        finish_budget=is_final
+                        and not funding.tail_enabled(root, direct_health, room),
                     )
                     available = quota = int(decision["may_submit_one_batch"])
                 else:
@@ -740,6 +744,7 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                 )
             )
             routes = ["batch"] * max(0, stop_n - next_n)
+            partial_final = False
             if (
                 rate_window
                 and not stopped
@@ -753,14 +758,17 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                     and (root / "flex" / "ALLOW_READY_BACKLOG").is_file()
                 ):
                     ready = funding.available_rows(root, open_flex, time.time())
+                room = CAP - MARGIN - ledger.committed()
+                partial_final = funding.tail_enabled(root, direct_health, room)
                 routes = funding.routes(
                     len(routes),
                     direct_health["target_packs"],
                     n_direct,
-                    CAP - MARGIN - ledger.committed(),
+                    room,
                     bool(pending or n_direct),
                     ready=ready,
                     rate=direct_health.get("probe_ceiling", 900),
+                    partial_final=partial_final,
                 )
             for idx, route in enumerate(routes[: max(0, job_limit - next_n)]):
                 n = next_n + idx
@@ -778,7 +786,7 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                         if not pending
                         and not n_direct
                         and not newly_reserved
-                        and route == "batch"
+                        and (route == "batch" or partial_final)
                         else None,
                         route,
                     )
@@ -787,7 +795,11 @@ def drive(root, active, parallel, poll, job_limit, rate_window=0):
                         n, c["sha256"], c["count"], c["reservation"], actual_route
                     )
                     newly_reserved += 1
-                except NoRoom:
+                except NoRoom as exc:
+                    if isinstance(exc, funding.UnfundableDirectRow):
+                        if not partial_final or pending or n_direct or newly_reserved:
+                            raise
+                        funding.record_tail(root, ledger, n, exc)
                     stopped = True
                     # A prepared file without any reservation was never uploaded.
                     # The final sub-pack may shrink after pending jobs settle.

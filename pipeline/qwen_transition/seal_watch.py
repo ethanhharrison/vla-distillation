@@ -23,13 +23,14 @@ def remote(args, **kwargs):
 
 def finish(dest):
     status = """import json,sqlite3,sys;from pathlib import Path
-from pipeline.transition_labels.budget import CAP,MARGIN,Ledger,upper
+from pipeline.transition_labels.budget import Ledger
+from pipeline.transition_labels.funding import budget_exhausted
 r=Path(sys.argv[1]);j=r/'campaign-stop.json'
 if not j.exists() or json.loads(j.read_text())['reason']!='budget or catalog exhausted':print('waiting')
 else:
  d=Ledger(r/'budget.sqlite');n,ok=d.db.execute('select count(*),count(settled) from jobs').fetchone()
  archived=sum(1 for _ in (r/'labels').glob('*/archive.json'))
- print('ready' if n==ok==archived and CAP-MARGIN-d.committed()<=upper(4000) else 'waiting')"""
+ print('ready' if n==ok==archived and budget_exhausted(r,d) else 'waiting')"""
     if (
         remote(
             ["-c", status, ROOT], capture_output=True, text=True, timeout=90
