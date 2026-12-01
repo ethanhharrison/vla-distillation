@@ -162,6 +162,28 @@ class InputTests(unittest.TestCase):
             )
         )
         self.assertEqual(sig["matmul_precision"], "highest")
+        self.assertEqual(sig["vision"], "q36-merger-position-v1")
+
+    def test_missing_vision_signature_never_qualifies_an_old_gate(self):
+        from pipeline.qwen_transition.example import REVISION
+        from pipeline.qwen_transition.train import verify_forward_gate
+        from pipeline.qwen_transition.vision_parity import RELEASED_PROFILE, profile_id
+
+        sig = {"vision": profile_id(RELEASED_PROFILE), "gdn": "jax"}
+        place = {"batch": 256, "seq_len": 1152}
+        gate = dict(
+            passed=True,
+            hf_revision=REVISION,
+            platform="tpu",
+            batch_protocol="real-minibatch-causal-v2",
+            math=sig,
+            placement=place,
+            reference_sha256="a" * 64,
+        )
+        verify_forward_gate(gate, sig, place, "a" * 64)
+        for old in ({"gdn": "jax"}, {**sig, "vision": profile_id("native")}):
+            with self.assertRaises(ValueError):
+                verify_forward_gate({**gate, "math": old}, sig, place, "a" * 64)
 
     def test_final_training_cannot_reuse_same_shape_different_data_or_smoke(self):
         from pipeline.qwen_transition.example import REVISION

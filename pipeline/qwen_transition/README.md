@@ -65,6 +65,29 @@ An optional second experiment holds the selected rate ceiling constant and alter
 
 ## Hardware qualification (not a production checkpoint)
 
+The hardware timings below were measured at length 1,024 with the original
+MaxText vision implementation. Later annotations exposed real inputs longer
+than 1,024. Do not use those timings or receipts as a measurement at 1,152.
+Our Qwen3.5 vision adapter changes only two operations to match the released
+HF model: the final patch merger uses exact GELU (the 27 vision blocks still
+use the tanh approximation), and the position interpolation result uses the
+vision compute dtype rather than always rounding to BF16. No checkpoint
+parameter name or shape changes. Production, backward qualification and AOT
+use the same adapter. Numerical receipts name the vision profile; older
+receipts cannot authorize training. CPU controls can vary the two operations
+independently, and CPU and TPU now use the same pinned padding ID (248044).
+
+On an independent real 1,033-token row padded to 1,152, the matched FP32
+CPU comparison passed with maximum KL 0.000054 across five full-vocabulary
+probes. BF16 CPU was less conclusive: the corrected model gave 0.01443
+versus unpadded BF16 HF and 0.02848 versus padded BF16 HF (above the
+0.025 gate), with all five top tokens matching both. Padded HF BF16 itself
+differs from padded HF FP32 by 0.02973 at the most sensitive token. This
+helps distinguish arithmetic sensitivity from a wrong token layout, but is
+not a reason to loosen the TPU tolerance. The optional CPU-only
+`merger-position-config-dtype` probe also forces the vision convolution,
+norms and MLPs to the configured forward dtype; it is not the training default.
+
 On a native 32-chip v5p in East5, the released PyTorch BF16 model and the
 converted model agreed on the top token at all six checked answer positions
 across two independent, four-image examples. We compared the entire vocabulary

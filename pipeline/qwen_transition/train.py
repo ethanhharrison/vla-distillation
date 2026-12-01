@@ -13,7 +13,8 @@ import numpy as np
 
 from pipeline.transition_labels.records import checked_bucket
 from .dataset import BATCH
-from .example import HEIGHT, WIDTH, REVISION, patch_layout
+from .example import HEIGHT, WIDTH, PAD_TOKEN_ID, REVISION, patch_layout
+from .vision_parity import RELEASED_PROFILE, profile_id, vision_profile
 
 NUMERICS = {
     "native": dict(attention="flash", float32_gate_logits=False),
@@ -25,7 +26,7 @@ NUMERICS = {
 }
 
 
-def math_signature(config):
+def math_signature(config, vision=RELEASED_PROFILE):
     return dict(
         attention=str(config.attention),
         float32_router=bool(config.float32_gate_logits),
@@ -33,6 +34,7 @@ def math_signature(config):
             config.matmul_precision, "value", config.matmul_precision
         ),
         gdn="tokamax" if config.use_tokamax_gdn else "jax",
+        vision=profile_id(vision),
     )
 
 
@@ -100,6 +102,8 @@ def splash_tiles(length):
 
 
 UPSTREAM = {
+    "layers/embeddings.py": "17f7026d4dd15a279d323fbd20b84ba8749deb95b99f6fe62f1c3566dc296bd3",
+    "models/qwen3_5_vision.py": "54da042d0062241f9c343e7b0e9deb2eeaa6752fe10691142b6c4b9c809bb213",
     "layers/encoders.py": "721e9a6bea26b66c29cfea87b27ae4f5f8def6565cba2bcb96db96f2f2b72d89",
     "trainers/pre_train/train.py": "65fa91e9f29ebe5b331f9f5b8cb4e93db2551ed0b1eadbd6dbba746d3c205e25",
     "utils/maxtext_utils.py": "1b15b4d9caf07f8c439db4a369d168fbcd0b414b46cffbdcf99a29260fddec4a",
@@ -329,13 +333,16 @@ def mix_reference(loader, replacements):
     return loader.distribute({k: arrays[k] for k in keys})
 
 
-def compare(config, gold, report, batch=BATCH, data=None):
+def compare(config, gold, report, batch=BATCH, data=None, *, vision=RELEASED_PROFILE):
     import jax
     import jax.numpy as jnp
     from flax import nnx
     from flax.linen import partitioning
     from maxtext.utils import model_creation_utils, maxtext_utils
     from scipy.special import log_softmax
+
+    if data is not None and vision != RELEASED_PROFILE:
+        raise ValueError("Production forward tests require the released vision profile")
 
     mesh = maxtext_utils.get_mesh_from_config(config)
     model = model_creation_utils.from_pretrained(config, mesh=mesh, model_mode="train")
@@ -352,7 +359,9 @@ def compare(config, gold, report, batch=BATCH, data=None):
 
     keys = ("inputs", "inputs_position", "inputs_segmentation", "images")
     ref_input = dict(
-        inputs=resize(z["inputs"], data[1].pad_token_id if data is not None else 0),
+        inputs=resize(
+            z["inputs"], data[1].pad_token_id if data is not None else PAD_TOKEN_ID
+        ),
         inputs_position=resize(z["inputs_position"]),
         inputs_segmentation=resize(z["inputs_segmentation"]),
         images=z["rgb"],
@@ -456,7 +465,7 @@ def compare(config, gold, report, batch=BATCH, data=None):
         top1_per_lane=masked(tops),
         reference_token_nll=(-r[idx, labels]).tolist(),
         target_token_nll=masked(-g[:, idx, labels]),
-        math=math_signature(config),
+        math=math_signature(config, vision),
         passed=bool(
             np.isfinite(kl).all()
             and kl[comparable].max() < 0.025
@@ -496,7 +505,11 @@ def main():
         help="Real-data backward/mesh qualification record",
     )
     p.add_argument("--trace", action="store_true")
-    a = p.parse_args()
+    run(p.parse_args())
+
+
+@vision_profile(RELEASED_PROFILE)
+def run(a):
     for key in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
         os.environ[key] = "1"
     if hashlib.sha256(a.manifest.read_bytes()).hexdigest() != a.manifest_sha256:
@@ -533,6 +546,7 @@ def main():
             float32_router=profile["float32_gate_logits"],
             matmul_precision=profile.get("matmul_precision", "default"),
             gdn=a.gdn_kernel,
+            vision=profile_id(RELEASED_PROFILE),
         )
         if not a.gold or a.numerics == "dot-diagnostic":
             raise ValueError(

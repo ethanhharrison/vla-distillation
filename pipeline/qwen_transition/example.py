@@ -11,6 +11,7 @@ from pipeline.transition_labels.request import FIELDS, validate
 
 REPO = "Qwen/Qwen3.6-35B-A3B"
 REVISION = "345d467b117d1fd5eda9b879a5988de9ae5f47a7"
+PAD_TOKEN_ID = 248044  # <|endoftext|> in this exact tokenizer revision
 MAXTEXT = "5c79cad4a21afd3e7fc6ef9688e6fc56ce317a9e"
 HEIGHT, WIDTH, PATCH, MERGE = 288, 512, 16, 2
 TOKENS_PER_IMAGE = HEIGHT * WIDTH // (PATCH * MERGE) ** 2
@@ -46,6 +47,8 @@ def canonical(answer):
 class Tokens:
     def __init__(self, tokenizer):
         self.t = tokenizer
+        if tokenizer.pad_token_id != PAD_TOKEN_ID:
+            raise ValueError("Unexpected pad ID for pinned Qwen tokenizer")
         raw = tokenizer.apply_chat_template(
             messages(),
             tokenize=False,

@@ -7,11 +7,10 @@ from collections import Counter
 from pathlib import Path
 
 from .train import NUMERICS, integrate, pin_root, training_options, vision_interface
+from .vision_parity import RELEASED_PROFILE, profile_id, vision_profile
 
 
 def main():
-    from maxtext.trainers.pre_train import train_compile
-
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--tokenizer", type=Path, required=True)
@@ -26,7 +25,13 @@ def main():
     p.add_argument(
         "--length", type=int, help="Optional longer, tile-aligned shape to compile"
     )
-    a = p.parse_args()
+    run(p.parse_args())
+
+
+@vision_profile(RELEASED_PROFILE)
+def run(a):
+    from maxtext.trainers.pre_train import train_compile
+
     m = json.loads(a.manifest.read_text())
     if a.length:
         if a.length % 128 or a.length < m["max_actual_tokens"]:
@@ -72,6 +77,7 @@ def main():
             remat=a.remat,
             gdn_kernel=a.gdn_kernel,
             numerics=a.numerics,
+            vision=profile_id(RELEASED_PROFILE),
             peak_bytes=stats.peak_memory_in_bytes,
             temporary_bytes=stats.temp_size_in_bytes,
             argument_bytes=stats.argument_size_in_bytes,

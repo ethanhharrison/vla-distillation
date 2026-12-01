@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from maxtext.configs import pyconfig
 from .train import compare, pin_root, vision_interface
+from .vision_parity import PROFILES, RELEASED_PROFILE, vision_profile
 
 
 def main():
@@ -16,6 +17,12 @@ def main():
     p.add_argument("report", type=Path)
     p.add_argument("--length", type=int, default=1024)
     p.add_argument("--layer-trace", type=Path)
+    p.add_argument(
+        "--vision-profile",
+        choices=PROFILES,
+        default=RELEASED_PROFILE,
+        help="Isolate source-framework vision implementation differences",
+    )
     p.add_argument(
         "--full-precision",
         action="store_true",
@@ -73,8 +80,8 @@ def main():
             "load_parameters_path=" + str(a.checkpoint),
         ]
     )
-    with trace:
-        compare(cfg, a.gold, a.report, batch=1)
+    with trace, vision_profile(a.vision_profile):
+        compare(cfg, a.gold, a.report, batch=1, vision=a.vision_profile)
 
 
 if __name__ == "__main__":
