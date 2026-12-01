@@ -162,6 +162,8 @@ def main():
         "prefix-cache-decision",
         "prefix-cache-flex-trial",
         "prefix-cache-flex-decision",
+        "prefix-cache-flex-recheck-v2-trial",
+        "prefix-cache-flex-recheck-v2-decision",
     ):
         path = root / (name + ".json")
         marker = root / (name + "-archive.json")

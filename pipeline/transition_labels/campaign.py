@@ -108,9 +108,7 @@ def prepare(root, n, api, ledger, prompt, protocol, remaining=None, route="batch
                 body["max_output_tokens"] = MAX_OUTPUT
                 if route == "flex":
                     body["service_tier"] = "flex"
-                static = cache_mode == "static" or (
-                    cache_mode == "trial" and len(mapping) % 10 == 0
-                )
+                static = prefix_cache.use_static(cache_mode, n, len(mapping))
                 if static:
                     body = prefix_cache.static_hint(body)
                 bound = ceiling(api, ledger, protocol, sizes, body)
