@@ -53,6 +53,24 @@ def score_positions(prefix_length, used, extra=()):
     return indices
 
 
+def padded_student_inputs(args, used, length, pad_id):
+    import torch.nn.functional as F
+
+    if length % 128 or length < used:
+        raise ValueError("Padding control must fit all real causal inputs")
+    out = dict(args)
+    for key, fill in (
+        ("input_ids", pad_id),
+        ("attention_mask", 0),
+        ("mm_token_type_ids", 0),
+    ):
+        if args[key].shape != (1, used + 1):
+            raise ValueError("Expected one HF reference ending in EOS")
+        # The last answer token predicts EOS; EOS itself is not a student input.
+        out[key] = F.pad(args[key][:, :used], (0, length - used), value=fill)
+    return out
+
+
 def main():
     import torch
     from transformers import (
@@ -70,6 +88,11 @@ def main():
     p.add_argument("--archive-sha256")
     p.add_argument("--sample-id")
     p.add_argument("--also-score", type=int, action="append", default=[])
+    p.add_argument(
+        "--forward-pad-to",
+        type=int,
+        help="Diagnostic HF forward on the exact padded student input",
+    )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument(
         "--query-index",
@@ -135,6 +158,10 @@ def main():
     )
     if not a.logits:
         return
+    if a.forward_pad_to is not None:
+        args = padded_student_inputs(
+            args, n, a.forward_pad_to, proc.tokenizer.pad_token_id
+        )
     torch.set_num_threads(12)
     model = Qwen3_5MoeForConditionalGeneration.from_pretrained(
         a.hf, dtype=torch.bfloat16, local_files_only=True, attn_implementation="sdpa"
@@ -147,8 +174,14 @@ def main():
             .numpy()
         )
     a.out.parent.mkdir(parents=True, exist_ok=True)
+    extra = {} if a.forward_pad_to is None else {"hf_padded_length": a.forward_pad_to}
     np.savez_compressed(
-        a.out, positions=indices.numpy(), logits=logits, rgb=pixels(jpeg), **example
+        a.out,
+        positions=indices.numpy(),
+        logits=logits,
+        rgb=pixels(jpeg),
+        **example,
+        **extra,
     )
     print(
         "Saved full-vocabulary HF reference at response positions",

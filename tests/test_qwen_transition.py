@@ -13,6 +13,34 @@ from pipeline.qwen_transition.example import (
 
 
 class InputTests(unittest.TestCase):
+    def test_hf_padding_control_excludes_eos_and_preserves_views(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("HF reference runtime requires torch")
+        from pipeline.qwen_transition.reference import padded_student_inputs
+
+        tokens = torch.arange(6)[None, :]
+        args = dict(
+            input_ids=tokens,
+            attention_mask=torch.ones_like(tokens),
+            mm_token_type_ids=tokens % 2,
+            pixel_values=torch.zeros(1),
+        )
+        out = padded_student_inputs(args, 5, 128, 42)
+        for key, fill in (
+            ("input_ids", 42),
+            ("attention_mask", 0),
+            ("mm_token_type_ids", 0),
+        ):
+            self.assertTrue(torch.equal(out[key][:, :5], args[key][:, :5]))
+            self.assertTrue(torch.all(out[key][:, 5:] == fill))
+            self.assertEqual(tuple(out[key].shape), (1, 128))
+        self.assertIs(out["pixel_values"], args["pixel_values"])
+        self.assertEqual(tuple(args["input_ids"].shape), (1, 6))
+        with self.assertRaises(ValueError):
+            padded_student_inputs(args, 5, 4, 42)
+
     def test_reference_probes_include_real_tokens_on_both_sides_of_boundary(self):
         from pipeline.qwen_transition.reference import score_positions
 
